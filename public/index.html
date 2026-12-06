@@ -10,7 +10,20 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="icon" href="/icons/icon-192.png">
-<title>Xeque Global — Xadrez online</title>
+<title>Xeque Global — Xadrez online grátis: jogue, treine e suba no ranking</title>
+<meta name="description" content="Xeque Global — xadrez online grátis: jogue contra o computador ou contra jogadores do mundo todo, treine com problemas diários, participe de torneios e suba no ranking Elo.">
+<meta name="keywords" content="xadrez, xadrez online, jogar xadrez, xadrez grátis, ranking Elo, torneios de xadrez, treino de xadrez, Chess960">
+<link rel="canonical" href="https://xeque-global.onrender.com/">
+<meta property="og:title" content="Xeque Global — Xadrez online grátis">
+<meta property="og:description" content="Jogue xadrez online grátis contra o computador ou jogadores do mundo todo, treine e suba no ranking Elo.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://xeque-global.onrender.com/">
+<meta property="og:site_name" content="Xeque Global">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Xeque Global — Xadrez online grátis">
+<meta name="twitter:description" content="Jogue xadrez online grátis contra o computador ou jogadores do mundo todo, treine e suba no ranking Elo.">
+<!-- Verificação do Google Search Console: quando o Kaique registar o site,
+     colar aqui a meta tag que o Google dá (ex.: <meta name="google-site-verification" content="CÓDIGO_DO_GOOGLE">). Sem ela, o Google não confirma que o site é seu. -->
 <style>
   body{font-family:system-ui,sans-serif;background:#161512;color:#ededed;margin:0 auto;padding:14px;max-width:720px}
   h1{font-size:22px;margin:4px 0 10px} h2{font-size:17px;margin:16px 0 8px} h3{font-size:15px;margin:12px 0 6px}
@@ -56,6 +69,9 @@ const PIECES={K:'♔',Q:'♕',R:'♖',B:'♗',N:'♘',P:'♙',k:'♚',q:'♛',r:
 let guestId=localStorage.getItem('xadrez-online-guest-id');
 if(!guestId){guestId='g-'+Math.random().toString(36).slice(2,12)+Date.now().toString(36);localStorage.setItem('xadrez-online-guest-id',guestId);}
 let token=localStorage.getItem('xg-token')||'';
+// Jogar sem cadastro (visitante): fica na tela de visitante para jogar
+// contra o computador sem conta; a escolha fica guardada no aparelho.
+let guestMode=localStorage.getItem('xg-guest-mode')==='1';
 let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], fetchedAt=0;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
 let botGameId=null;
@@ -144,7 +160,7 @@ function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclic
 function render(){
   const app=$('#app');
   if((gameId||botGameId)&&game){renderGame(app);return;}
-  if(!profile){renderAuth(app);return;}
+  if(!profile){if(guestMode)renderGuest(app);else renderAuth(app);return;}
   let h=tabsHtml();
   if(view==='treino')return renderTraining(app,h);
   if(view==='torneios')return renderTournaments(app,h);
@@ -191,18 +207,32 @@ function renderAuth(app){
   } else {
     h+=`<input id="u" placeholder="Nome de usuário" maxlength="24">${authMode==='register'?'<input id="ct" placeholder="País (ex.: Brasil)">':''}<span class="pw"><input type="password" id="pw" placeholder="Senha">${eyeBtn('pw')}</span><button id="doAuth">${authMode==='login'?'Entrar':'Criar conta'}</button>`;
   }
-  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p><p class="muted">⚠️ No plano gratuito, as contas podem ser apagadas quando o site atualiza. Se o login disser que a conta não existe, crie a conta novamente com o mesmo nome. Conta nova começa com 1200 de Elo, como todo jogador.</p><p class="muted">Fundador: Kaique Josué Souza Ferreira</p></div>`;
+  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p><p class="muted">⚠️ No plano gratuito, as contas podem ser apagadas quando o site atualiza. Se o login disser que a conta não existe, crie a conta novamente com o mesmo nome. Conta nova começa com 1200 de Elo, como todo jogador.</p><p class="muted">Fundador: Kaique Josué Souza Ferreira</p><button class="sec" id="guestBtn">🎮 Jogar sem cadastro</button><p class="muted">Sem conta, sem Elo — só contra o computador. Se gostar, crie sua conta para jogar online.</p></div>`;
   app.innerHTML=h; bindEyes();
   document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>{authMode=b.dataset.auth;authMsg='';render();});
+  $('#guestBtn').onclick=()=>{guestMode=true;localStorage.setItem('xg-guest-mode','1');render();};
   $('#doAuth').onclick=async()=>{
     try{
       let r;
       if(authMode==='login') r=await post('/api/login',{username:$('#u').value,password:$('#pw').value});
       else if(authMode==='register') r=await post('/api/register',{username:$('#u').value,password:$('#pw').value,country:$('#ct')?.value||''});
       else r=await post('/api/recover',{username:$('#u').value,code:$('#code').value,newPassword:$('#pw2').value});
-      token=r.token; localStorage.setItem('xg-token',token); profile=r.profile; authMsg=''; view='jogar'; render(); refreshLobby();
+      token=r.token; localStorage.setItem('xg-token',token); profile=r.profile; authMsg=''; view='jogar'; guestMode=false; localStorage.removeItem('xg-guest-mode'); render(); refreshLobby();
     }catch(e){authMsg=e.message;render();}
   };
+}
+// Tela do visitante (sem cadastro): jogar contra o computador sem conta,
+// com os mesmos níveis, cores e ritmos do modo logado. A qualquer momento
+// a pessoa pode criar a conta grátis para jogar online, entrar no ranking
+// e participar de torneios — nunca é obrigada.
+function renderGuest(app){
+  const tcs=lobby?.timeControls||[{key:'none',label:'Sem relógio'},{key:'1+0',label:'Bullet 1+0'},{key:'3+2',label:'Blitz 3+2'},{key:'5+0',label:'Blitz 5+0'},{key:'10+5',label:'Rápidas 10+5'},{key:'30+20',label:'Clássico 30+20'}];
+  let h=`<div class="card"><h2>🎮 Jogar sem cadastro</h2><p class="muted">Jogue contra o computador sem criar conta — treino, sem Elo e sem ranking. Se gostar, crie sua conta grátis para jogar online.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc">${tcs.map(t=>`<option value="${t.key}"${t.key==='none'?' selected':''}>${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
+  h+=`<div class="card"><h2>🙂 Gostou do Xeque Global?</h2><p class="muted">Crie sua conta grátis para jogar online contra jogadores do mundo todo, entrar no ranking Elo e participar de torneios.</p><div class="row"><button id="guestSignup">Criar conta grátis</button><button class="sec" id="guestLogin">Já tenho conta — Entrar</button></div></div>`;
+  app.innerHTML=h;
+  $('#botBtn').onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  $('#guestSignup').onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='register';authMsg='';render();};
+  $('#guestLogin').onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='login';authMsg='';render();};
 }
 async function loadTraining(){try{training=await api('/api/training?guestId='+guestId);}catch{training=null;} if(!learn){try{learn=await api('/api/learn');}catch{}}}
 async function loadTournaments(){try{tournaments=(await api('/api/tournaments')).tournaments;}catch{tournaments=[];}}
@@ -303,7 +333,7 @@ function renderProfile(app,h){
   const rf=$('#restoreFounder'); if(rf) rf.onclick=async()=>{try{const r=await post('/api/founder/restore',{});profile=r.profile;$('#fmsg').innerHTML='<span class="ok">Fundador restaurado: 2500 Elo · XGM!</span>';render();refreshLobby();}catch(e){const m=$('#fmsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#chgPw').onclick=async()=>{try{const r=await post('/api/change-password',{currentPassword:$('#curpw').value,newPassword:$('#newpw').value});token=r.token;localStorage.setItem('xg-token',token);$('#pwmsg').innerHTML='<span class="ok">Senha trocada!</span>';}catch(e){$('#pwmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#genCode').onclick=async()=>{try{const r=await post('/api/recovery-code',{});$('#codemsg').innerHTML=`<b>Código: ${r.code}</b> — ${esc(r.warning)}`;}catch(e){$('#codemsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
-  $('#logoutBtn').onclick=async()=>{await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';render();};
+  $('#logoutBtn').onclick=async()=>{await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';guestMode=false;localStorage.removeItem('xg-guest-mode');render();};
 }
 function renderGame(app){
   validateSelection();
@@ -344,7 +374,7 @@ function renderGame(app){
   const clocksHtml = flipped ? clockWHtml + clockBHtml : clockBHtml + clockWHtml;
   let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
     ${clocksHtml}</div>`}
-  <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${eloLine}
+  <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${eloLine}${game.status==='finished'&&isBot&&!profile?'<p class="muted">🙂 Gostou? Crie sua conta grátis para jogar online, entrar no ranking Elo e participar de torneios.</p>':''}
   <div class="board">`;
   for(let r=0;r<8;r++)for(let col=0;col<8;col++){
     const sq=sqAt(r,col);
@@ -368,8 +398,10 @@ function renderGame(app){
     else h+=`<button id="rematchBtn">Pedir revanche</button>`;
     if(game.rematchGameId)h+=`<button id="goRematch">Ir para a revanche</button>`;
   }
+  if(game.status==='finished'&&isBot&&!profile)h+=`<button id="guestSignup2">Criar conta grátis</button>`;
   h+=`<button class="sec" id="soundBtn">${soundOn?'🔊 Som: ligado':'🔇 Som: desligado'}</button><button class="sec" id="backBtn">Voltar ao lobby</button></div><span id="msg"></span></div>`;
   app.innerHTML=h;
+  const gs2=$('#guestSignup2');if(gs2)gs2.onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='register';authMsg='';gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;render();};
   const sb=$('#soundBtn');if(sb)sb.onclick=()=>{soundOn=!soundOn;localStorage.setItem('xg-sound',soundOn?'on':'off');if(soundOn)playMoveSound('e4');render();};
   document.querySelectorAll('.sq').forEach(el=>el.onclick=()=>onSquare(el.dataset.sq));
   document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});

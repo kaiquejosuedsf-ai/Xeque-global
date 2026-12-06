@@ -181,6 +181,19 @@ function requireAuth(ctx) {
   if (!me.passwordHash) throw Object.assign(new Error("Proteja sua conta com uma senha antes de continuar."), { status: 403 });
   return me;
 }
+// Jogar sem cadastro (visitante): o jogo contra o computador não exige
+// conta nem login. O visitante é identificado só pelo guestId do aparelho
+// (sem criar jogador, sem Elo, sem ranking).
+function botActor({ body = {}, headers = {} }) {
+  const me = authPlayer({ body, headers });
+  const guestId = String(body.guestId || "");
+  return { me, guestId: guestId.length >= 8 ? guestId : "" };
+}
+function botGameOwner(bg, actor) {
+  if (bg.playerId != null) return !!actor.me && actor.me.id === bg.playerId;
+  if (bg.guestId) return !!actor.guestId && bg.guestId === actor.guestId;
+  return false;
+}
 
 // ---------- regras ----------
 const parseMoves = (json) => { try { const v = JSON.parse(json); return Array.isArray(v) ? v.filter((m) => typeof m === "string") : []; } catch { return []; } };
@@ -244,6 +257,13 @@ function applyResult(game, result, reason, clocks) {
   // de facto ganharam/perderam. Não há piso de fundador: quem perdeu, perde.
   game.whiteDelta = white.rating - whiteBefore; game.blackDelta = black.rating - blackBefore;
   if (game.tournamentId) updateTournamentAfterGame(game);
+  // O ranking é gravado logo no fim da partida, aqui — não só na memória.
+  // Isto é o que garante o fim por tempo: a bandeira só é descoberta
+  // mais tarde, num caminho de leitura (GET /api/game ou /api/lobby, via
+  // settleTimeout), que nunca grava por si; sem este save, o Elo e as
+  // vitórias/empates/derrotas desse fim por tempo viviam só na memória e
+  // perdiam-se no próximo reinício/redeploy do servidor.
+  save();
   return game;
 }
 function settleTimeout(game) {
@@ -789,15 +809,19 @@ const routes = {
   },
 
   // --- Jogar contra o computador (treino, sem Elo) ---
+  // Visitante (sem cadastro) também pode: é identificado só pelo guestId,
+  // sem criar jogador, sem Elo e sem ranking.
   "POST /api/bot/new": async ({ body, headers }) => {
-    const me = requireAuth({ body, headers });
+    const actor = botActor({ body, headers });
+    if (!actor.me && !actor.guestId) err("Faça login ou jogue sem cadastro.", 401);
+    const me = actor.me;
     const level = BOT_LEVELS[body.level] ? body.level : "medio";
     let playerColor = body.color === "b" ? "b" : body.color === "w" ? "w" : (Math.random() < 0.5 ? "w" : "b");
     const tcKey = body.timeControl === "none" || !body.timeControl ? "none" : body.timeControl;
     if (tcKey !== "none" && !TIME_CONTROLS[tcKey]) err("Ritmo inválido.");
     const tc = tcKey === "none" ? null : TIME_CONTROLS[tcKey];
     const now = Date.now();
-    const bg = { id: db.nextBotGameId++, playerId: me.id, level, playerColor, timeControl: tcKey, initialMs: tc?.initialMs ?? null, incrementMs: tc?.incrementMs ?? 0, fen: new Chess().fen(), moves: "[]", status: "active", result: null, endReason: null, whiteMs: tc?.initialMs ?? null, blackMs: tc?.initialMs ?? null, turnStartedAt: now, createdAt: now, updatedAt: now };
+    const bg = { id: db.nextBotGameId++, playerId: me?.id ?? null, guestId: me ? null : actor.guestId, level, playerColor, timeControl: tcKey, initialMs: tc?.initialMs ?? null, incrementMs: tc?.incrementMs ?? 0, fen: new Chess().fen(), moves: "[]", status: "active", result: null, endReason: null, whiteMs: tc?.initialMs ?? null, blackMs: tc?.initialMs ?? null, turnStartedAt: now, createdAt: now, updatedAt: now };
     db.botGames.push(bg);
     // Se o computador é brancas, ele joga primeiro.
     if (playerColor === "b") {
@@ -810,13 +834,18 @@ const routes = {
   "GET /api/bot/game": ({ q, headers }) => {
     const me = authPlayer({ q, headers });
     const bg = db.botGames.find((x) => x.id === Number(q.id));
-    if (!bg || (me && bg.playerId !== me.id)) return { botGame: null };
+    if (!bg) return { botGame: null };
+    // O jogo pertence a uma conta (playerId) ou a um visitante (guestId):
+    // só o dono vê o jogo.
+    if (bg.playerId != null) { if (!me || bg.playerId !== me.id) return { botGame: null }; }
+    else if (bg.guestId) { if (!q.guestId || bg.guestId !== q.guestId) return { botGame: null }; }
     return { botGame: toBotState(bg, me) };
   },
   "POST /api/bot/move": async ({ body, headers }) => {
-    const me = requireAuth({ body, headers });
+    const actor = botActor({ body, headers });
     const bg = db.botGames.find((x) => x.id === Number(body.botGameId));
-    if (!bg || bg.playerId !== me.id) err("Partida contra o computador não encontrada.", 404);
+    if (!bg || !botGameOwner(bg, actor)) err("Partida contra o computador não encontrada.", 404);
+    const me = actor.me;
     if (bg.status !== "active") err("Esta partida já terminou.");
     const chess = new Chess(bg.fen);
     if (chess.turn() !== bg.playerColor) err("Agora é a vez do computador.");
@@ -838,9 +867,10 @@ const routes = {
     return { botGame: toBotState(bg, me) };
   },
   "POST /api/bot/resign": async ({ body, headers }) => {
-    const me = requireAuth({ body, headers });
+    const actor = botActor({ body, headers });
     const bg = db.botGames.find((x) => x.id === Number(body.botGameId));
-    if (!bg || bg.playerId !== me.id) err("Partida contra o computador não encontrada.", 404);
+    if (!bg || !botGameOwner(bg, actor)) err("Partida contra o computador não encontrada.", 404);
+    const me = actor.me;
     if (bg.status !== "active") err("Esta partida já terminou.");
     bg.status = "finished"; bg.result = bg.playerColor === "w" ? "0-1" : "1-0"; bg.endReason = "resign";
     save();
@@ -1109,7 +1139,7 @@ function analyzeOpenings(games, username) {
 }
 
 // ---------- servidor HTTP + WebSocket ----------
-const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".png": "image/png", ".webp": "image/webp", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json", ".svg": "image/svg+xml" };
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".png": "image/png", ".webp": "image/webp", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json", ".svg": "image/svg+xml", ".txt": "text/plain; charset=utf-8", ".xml": "application/xml; charset=utf-8" };
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://localhost:${PORT}`);

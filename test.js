@@ -5,7 +5,14 @@
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
 import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool } from "./server.js";
+import fs from "node:fs";
 const BASE = process.env.BASE || "http://localhost:3000";
+// O que está gravado no disco (data.json, quando não há DATABASE_URL) —
+// é o que um servidor reiniciado carregaria. Ler o ficheiro de novo é a
+// prova de que o ranking foi mesmo salvo, e não só mudado na memória.
+const savedState = () => JSON.parse(fs.readFileSync(new URL("./data.json", import.meta.url), "utf8"));
+const diskPlayer = (name) => savedState().players.find((p) => p.name === name);
+const diskGame = (id) => savedState().games.find((g) => g.id === id);
 const results = [];
 function check(name, ok, detail = "") { results.push({ name, ok, detail }); console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? " — " + detail : ""}`); }
 async function api(path, opts = {}) {
@@ -118,6 +125,12 @@ try {
   check("vitória soma 1 vitória ao vencedor e 1 derrota ao perdedor no ranking", lbWhite?.wins === 1 && lbWhite?.rating === 1220 && lbBlack?.losses === 1 && lbBlack?.rating === 1180, `brancas ${lbWhite?.rating} ${lbWhite?.wins}V · pretas ${lbBlack?.rating} ${lbBlack?.losses}D`);
   const recent1 = lobby.myRecent.find((x) => x.id === gameId);
   check("partidas recentes mostram o delta de Elo da partida", recent1?.delta === (recent1?.myColor === "w" ? 20 : -20) && recent1?.eloBefore === 1200 && recent1?.eloAfter === 1200 + recent1.delta, `delta=${recent1?.delta} Elo ${recent1?.eloBefore} → ${recent1?.eloAfter}`);
+  // Ranking salvo a cada partida: o fim da partida grava logo no disco
+  // (Elo, vitórias/empates/derrotas e delta), não só na memória — o
+  // data.json lido de novo é o que um servidor reiniciado carregaria.
+  const dResW = diskPlayer(lbWhite.name), dResB = diskPlayer(lbBlack.name), dgRes = diskGame(gameId);
+  check("ranking salvo: após a desistência, o disco tem o mesmo Elo e V/D do ranking", dResW?.rating === lbWhite.rating && dResW?.wins === lbWhite.wins && dResB?.rating === lbBlack.rating && dResB?.losses === lbBlack.losses, `disco ${dResW?.rating} ${dResW?.wins}V · ${dResB?.rating} ${dResB?.losses}D`);
+  check("ranking salvo: após a desistência, o disco tem o delta de Elo guardado na partida", dgRes?.status === "finished" && dgRes?.whiteDelta === res.game.whiteDelta && dgRes?.blackDelta === res.game.blackDelta, `whiteDelta=${dgRes?.whiteDelta} blackDelta=${dgRes?.blackDelta}`);
   const eloBeforeDouble = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;
   const resignAgain = await post("/api/resign", { gameId }, blackToken).then(() => false).catch(() => true);
   const drawAgain = await post("/api/draw-respond", { gameId, accept: true }, whiteToken).then(() => false).catch(() => true);
@@ -156,6 +169,52 @@ try {
   check("perfil mostra vitórias, empates, derrotas e Elo (1V ou 1D + 1E após vitória/derrota e empate)", me1.profile.draws === 1 && (me1.profile.wins + me1.profile.losses) === 1 && me1.profile.rating !== 1200, `${me1.profile.wins}V ${me1.profile.draws}E ${me1.profile.losses}D · Elo ${me1.profile.rating}`);
   const recentDraw = lbDraw.myRecent.find((x) => x.id === acc.gameId);
   check("partidas recentes mostram o delta do empate (desafiante é brancas)", recentDraw?.myColor === "w" && recentDraw?.delta === drawRes.game.whiteDelta, `delta=${recentDraw?.delta}`);
+  const dDraw1 = diskPlayer(u1), dDraw2 = diskPlayer(u2), dgDraw = diskGame(acc.gameId);
+  check("ranking salvo: após o empate, o disco tem 1 empate para os dois e o delta na partida", dDraw1?.draws === 1 && dDraw2?.draws === 1 && dgDraw?.status === "finished" && dgDraw?.result === "1/2-1/2" && dgDraw?.whiteDelta === drawRes.game.whiteDelta && dgDraw?.blackDelta === drawRes.game.blackDelta, `empates=${dDraw1?.draws}/${dDraw2?.draws} delta=${dgDraw?.whiteDelta}/${dgDraw?.blackDelta}`);
+
+  // Xeque-mate (mate do louco) numa partida de desafio: o fim por mate
+  // também grava logo o ranking no disco.
+  const mateW = (await api("/api/me", { token: t1 })).profile, mateB = (await api("/api/me", { token: t2 })).profile;
+  const chM = await post("/api/challenge", { username: u2, timeControl: "3+2", variant: "padrao" }, t1);
+  const accM = await post("/api/challenge/respond", { challengeId: chM.challenge.id, accept: true }, t2);
+  await post("/api/move", { gameId: accM.gameId, from: "f2", to: "f3" }, t1);
+  await post("/api/move", { gameId: accM.gameId, from: "e7", to: "e5" }, t2);
+  await post("/api/move", { gameId: accM.gameId, from: "g2", to: "g4" }, t1);
+  const mateRes = await post("/api/move", { gameId: accM.gameId, from: "d8", to: "h4" }, t2);
+  check("xeque-mate encerra a partida (mate do louco, pretas vencem)", mateRes.game.status === "finished" && mateRes.game.result === "0-1" && mateRes.game.endReason === "checkmate", `resultado=${mateRes.game.result} motivo=${mateRes.game.endReason}`);
+  const expWin = eloDelta(mateB.rating, mateW.rating, eloK(mateB.rating, mateB.wins + mateB.draws + mateB.losses));
+  const expLoss = eloLoss(mateW.rating, mateB.rating, eloK(mateW.rating, mateW.wins + mateW.draws + mateW.losses));
+  const dMateW = diskPlayer(u1), dMateB = diskPlayer(u2), dgMate = diskGame(accM.gameId);
+  check("ranking salvo: após o xeque-mate, o disco tem o Elo novo e 1D/1V de cada lado", dMateW?.rating === mateW.rating + expLoss && dMateW?.losses === mateW.losses + 1 && dMateB?.rating === mateB.rating + expWin && dMateB?.wins === mateB.wins + 1, `disco ${u1}=${dMateW?.rating} ${dMateW?.losses}D · ${u2}=${dMateB?.rating} ${dMateB?.wins}V`);
+  check("ranking salvo: após o xeque-mate, o disco tem o delta guardado na partida", dgMate?.status === "finished" && dgMate?.endReason === "checkmate" && dgMate?.whiteDelta === expLoss && dgMate?.blackDelta === expWin, `whiteDelta=${dgMate?.whiteDelta} blackDelta=${dgMate?.blackDelta}`);
+
+  // Fim por tempo (bandeira): era o caso que não gravava o ranking. A
+  // bandeira só é descoberta quando alguém lê a partida (GET /api/game ou
+  // /api/lobby), um caminho de leitura que nunca gravava — o Elo e o V/D
+  // viviam só na memória e perdiam-se no reinício. Agora o fim da partida
+  // grava logo no disco, por isso a leitura que descobre a bandeira já
+  // deixa o ranking salvo.
+  const u3 = "TempoA" + tag, u4 = "TempoB" + tag;
+  const r3 = await post("/api/register", { username: u3, password: "senha123" });
+  const t3 = r3.token;
+  const r4 = await post("/api/register", { username: u4, password: "senha123" });
+  const t4 = r4.token;
+  const chT = await post("/api/challenge", { username: u4, timeControl: "1+0", variant: "padrao" }, t3);
+  const accT = await post("/api/challenge/respond", { challengeId: chT.challenge.id, accept: true }, t4);
+  await post("/api/move", { gameId: accT.gameId, from: "e2", to: "e4" }, t3);
+  // Bullet 1+0: as pretas têm 60 s a partir deste lance. Esperar a bandeira cair.
+  await new Promise((r) => setTimeout(r, 62000));
+  const timeoutGame = (await api(`/api/game?id=${accT.gameId}`, { token: t3 })).game;
+  check("fim por tempo: a bandeira das pretas cai e as brancas vencem (descoberto ao ler a partida)", timeoutGame.status === "finished" && timeoutGame.result === "1-0" && timeoutGame.endReason === "timeout", `resultado=${timeoutGame.result} motivo=${timeoutGame.endReason}`);
+  const dT3 = diskPlayer(u3), dT4 = diskPlayer(u4), dgT = diskGame(accT.gameId);
+  check("ranking salvo: após o fim por tempo, o disco tem o Elo novo (1220/1180) e 1V/1D", dT3?.rating === 1220 && dT3?.wins === 1 && dT4?.rating === 1180 && dT4?.losses === 1, `disco ${u3}=${dT3?.rating} ${dT3?.wins}V · ${u4}=${dT4?.rating} ${dT4?.losses}D`);
+  check("ranking salvo: após o fim por tempo, o disco tem o delta guardado na partida", dgT?.status === "finished" && dgT?.endReason === "timeout" && dgT?.whiteDelta === 20 && dgT?.blackDelta === -20, `whiteDelta=${dgT?.whiteDelta} blackDelta=${dgT?.blackDelta}`);
+  const lbTimeout = await api("/api/me", { token: t3 });
+  const lbTimeout4 = await api("/api/me", { token: t4 });
+  check("ranking salvo: após o fim por tempo, o ranking mostra o Elo novo", lbTimeout.profile.rating === 1220 && lbTimeout4.profile.rating === 1180);
+  const moveAfterTimeout = await post("/api/move", { gameId: accT.gameId, from: "e7", to: "e5" }, t4).then(() => false).catch(() => true);
+  const eloAfterTimeout = (await api("/api/me", { token: t3 })).profile.rating;
+  check("fim por tempo não é aplicado duas vezes: lance depois do fim é recusado e o Elo não muda", moveAfterTimeout && eloAfterTimeout === 1220, `Elo=${eloAfterTimeout}`);
 
   // K da FIDE de ponta a ponta: 2500 (restaurado, jogador novo, K=40) x 1200 novo.
   // Sem piso de fundador: quem perde, perde Elo de verdade.
@@ -216,6 +275,50 @@ try {
   await post("/api/tournaments/join", { tournamentId: tour.tournament.id }, t2);
   const tours = await api("/api/tournaments");
   check("torneio listado", tours.tournaments.some((t) => t.id === tour.tournament.id));
+  // Ranking salvo a cada partida de torneio: ao encher, o torneio começa;
+  // a partida termina por desistência e o disco tem de ter o resultado, o
+  // ponto do vencedor no torneio e o Elo/V/D dos dois jogadores.
+  const u5 = "TorneioA" + tag, u6 = "TorneioB" + tag;
+  const r5 = await post("/api/register", { username: u5, password: "senha123" });
+  const t5 = r5.token;
+  const r6 = await post("/api/register", { username: u6, password: "senha123" });
+  const t6 = r6.token;
+  await post("/api/tournaments/join", { tournamentId: tour.tournament.id }, t5);
+  await post("/api/tournaments/join", { tournamentId: tour.tournament.id }, t6);
+  const tourLobby = await api("/api/lobby", { token: t1 });
+  const tourGameId = tourLobby.myGameId;
+  check("torneio começa quando enche (4 vagas) e o jogador tem partida", !!tourGameId, `jogo=${tourGameId}`);
+  const tourGame = (await api(`/api/game?id=${tourGameId}`, { token: t1 })).game;
+  const tourWinnerId = tourGame.white.id === r1.profile.id ? tourGame.black.id : tourGame.white.id;
+  const tourTokens = { [r1.profile.id]: t1, [r2.profile.id]: t2, [r5.profile.id]: t5, [r6.profile.id]: t6 };
+  const tourWinnerBefore = (await api("/api/me", { token: tourTokens[tourWinnerId] })).profile;
+  const tourLoserBefore = (await api("/api/me", { token: t1 })).profile;
+  const tourRes = await post("/api/resign", { gameId: tourGameId }, t1);
+  check("partida de torneio termina por desistência", tourRes.game.status === "finished" && tourRes.game.tournamentId === tour.tournament.id, `resultado=${tourRes.game.result}`);
+  const dTour = savedState();
+  const dgTour = dTour.games.find((g) => g.id === tourGameId);
+  const dTourT = dTour.tournaments.find((x) => x.id === tour.tournament.id);
+  const dTourWinner = dTour.players.find((p) => p.id === tourWinnerId);
+  const dTourLoser = dTour.players.find((p) => p.id === r1.profile.id);
+  check("ranking salvo: após a partida de torneio, o disco tem o Elo e V/D dos dois jogadores", dTourWinner?.rating === tourWinnerBefore.rating + eloDelta(tourWinnerBefore.rating, tourLoserBefore.rating, eloK(tourWinnerBefore.rating, tourWinnerBefore.wins + tourWinnerBefore.draws + tourWinnerBefore.losses)) && dTourLoser?.losses === tourLoserBefore.losses + 1, `vencedor=${dTourWinner?.rating} perdedor=${dTourLoser?.rating} ${dTourLoser?.losses}D`);
+  check("ranking salvo: após a partida de torneio, o disco tem o resultado, o delta e 1 ponto do vencedor no torneio", dgTour?.status === "finished" && dgTour?.tournamentId === tour.tournament.id && dgTour?.whiteDelta != null && dTourT?.standings?.[tourWinnerId] === 1, `pontos=${dTourT?.standings?.[tourWinnerId]} delta=${dgTour?.whiteDelta}/${dgTour?.blackDelta}`);
+  // Terminar o torneio (3 rodadas no Suíço) para não deixar partidas
+  // ativas que atrapalhem os testes seguintes: a fila casa com quem já
+  // tem partida ativa, por isso uma partida de torneio por terminar
+  // faria a fila devolver essa partida em vez de criar uma nova.
+  for (let i = 0; i < 8; i++) {
+    const st = (await api("/api/tournaments")).tournaments.find((x) => x.id === tour.tournament.id);
+    if (!st || st.status === "encerrado") break;
+    for (const tok of [t1, t2, t5, t6]) {
+      const lb = await api("/api/lobby", { token: tok });
+      if (lb.myGameId) {
+        const g = (await api(`/api/game?id=${lb.myGameId}`, { token: tok })).game;
+        if (g?.tournamentId === tour.tournament.id && g.status === "active") await post("/api/resign", { gameId: lb.myGameId }, tok);
+      }
+    }
+  }
+  const tourEnd = (await api("/api/tournaments")).tournaments.find((x) => x.id === tour.tournament.id);
+  check("torneio termina (3 rodadas) sem deixar partidas ativas", tourEnd?.status === "encerrado" && !!tourEnd?.championName, `campeão=${tourEnd?.championName}`);
 
   const live = await api("/api/live");
   check("ao vivo: Mundial Gukesh x Sindarov 3.5 x 5.5", live.world.score.Sindarov === 5.5 && live.world.gamesPlayed === 9);
@@ -234,6 +337,15 @@ try {
   const authSrc = home.slice(home.indexOf("function renderAuth"), home.indexOf("async function loadTraining"));
   const authSemFundador = authSrc.replace("Fundador: Kaique Josué Souza Ferreira", "");
   check("tela de login: só a linha do fundador, sem descrições — sem Elo, título ou biografia", home.includes("<h1>♞ Xeque Global</h1>") && authSrc.includes("Fundador: Kaique Josué Souza Ferreira") && !/criador|fundador|criado por|responsável|biografia|conquista|GM_Kaique|2500|volta com/i.test(authSemFundador));
+  // Google (SEO): título e descrição em português, Open Graph, canonical
+  // e o espaço comentado para a meta tag de verificação do Search Console.
+  check("google: título, descrição, keywords, canonical e Open Graph/Twitter no head", home.includes("<title>Xeque Global — Xadrez online grátis") && home.includes('name="description"') && home.includes("xadrez online grátis") && home.includes('name="keywords"') && home.includes('<link rel="canonical" href="https://xeque-global.onrender.com/"') && home.includes('property="og:title"') && home.includes('property="og:type" content="website"') && home.includes('property="og:url" content="https://xeque-global.onrender.com/"') && home.includes('name="twitter:card"') && home.includes("google-site-verification"));
+  const robotsRes = await fetch(BASE + "/robots.txt");
+  const robots = await robotsRes.text();
+  check("google: robots.txt permite tudo e aponta o sitemap", robotsRes.ok && robotsRes.headers.get("content-type")?.includes("text/plain") && robots.includes("User-agent: *") && robots.includes("Allow: /") && robots.includes("Sitemap: https://xeque-global.onrender.com/sitemap.xml"));
+  const smRes = await fetch(BASE + "/sitemap.xml");
+  const sm = await smRes.text();
+  check("google: sitemap.xml com as páginas públicas (/, privacidade, termos)", smRes.ok && smRes.headers.get("content-type")?.includes("xml") && sm.includes("<loc>https://xeque-global.onrender.com/</loc>") && sm.includes("<loc>https://xeque-global.onrender.com/privacidade.html</loc>") && sm.includes("<loc>https://xeque-global.onrender.com/termos.html</loc>") && sm.includes("<lastmod>2026-12-06</lastmod>"));
   check("partida criada na fila usa o ritmo escolhido (Blitz 5+0)", g.timeControl === "5+0");
   check("fim da partida: a página mostra 'Você ganhou/perdeu +N Elo' com Elo antes → depois e o delta nas recentes", home.includes("Você ganhou +") && home.includes("Você perdeu") && home.includes("whiteDelta") && home.includes("Elo ${before} → ${after}") && home.includes("g.delta") && home.includes("' Elo'"));
   const q31 = await post("/api/queue", { timeControl: "3+2" }, t1);
@@ -317,6 +429,32 @@ try {
   }
   const seqEnd = await api(`/api/bot/game?id=${botSeq.botGame.id}`, { token: t1 });
   check("computador Médio: responde a cada lance do jogador numa sequência de 4 lances", seqMoves >= 8 && (seqEnd.botGame.turn === "w" || seqEnd.botGame.status === "finished"), `lances=${seqMoves} vez=${seqEnd.botGame.turn}`);
+
+  // Jogar sem cadastro (visitante): contra o computador sem conta nem
+  // login, identificado só pelo guestId do aparelho. Sem criar jogador,
+  // sem Elo e sem ranking — e o jogo de um visitante não pode ser mexido
+  // por outro guestId.
+  const guestId = "g-visitante-" + tag;
+  const playersBeforeGuest = (await api("/api/health")).players;
+  const noAuthBot = await post("/api/bot/new", { level: "facil", color: "w", timeControl: "none" }).then(() => false).catch(() => true);
+  check("visitante: criar jogo contra o computador sem login e sem guestId é recusado", noAuthBot);
+  const gBot = await post("/api/bot/new", { level: "medio", color: "w", timeControl: "none", guestId });
+  check("visitante: cria jogo contra o computador só com o guestId, sem login", gBot.botGame?.status === "active" && gBot.botGame.myColor === "w");
+  const gLegal = await api(`/api/legal?botGameId=${gBot.botGame.id}&from=e2`);
+  check("visitante: lances legais do peão e2 no jogo sem cadastro", gLegal.moves.includes("e3") && gLegal.moves.includes("e4"));
+  const gMove = await post("/api/bot/move", { botGameId: gBot.botGame.id, from: "e2", to: "e4", guestId });
+  check("visitante: joga e2-e4 e o computador responde, sem login", gMove.botGame.moves.length === 2 && gMove.botGame.moves[0] === "e4" && gMove.botGame.status === "active");
+  const gGet = await api(`/api/bot/game?id=${gBot.botGame.id}&guestId=${guestId}`);
+  check("visitante: vê o próprio jogo contra o computador com o guestId", gGet.botGame?.id === gBot.botGame.id);
+  const gOther = await post("/api/bot/move", { botGameId: gBot.botGame.id, from: "d2", to: "d4", guestId: "g-outro-" + tag }).then(() => false).catch(() => true);
+  check("visitante: outro guestId não pode jogar no jogo de um visitante", gOther);
+  const gBlack = await post("/api/bot/new", { level: "facil", color: "b", timeControl: "none", guestId });
+  check("visitante de pretas: computador joga primeiro", gBlack.botGame.myColor === "b" && gBlack.botGame.moves.length === 1);
+  const gResign = await post("/api/bot/resign", { botGameId: gBot.botGame.id, guestId });
+  check("visitante: desistir encerra a partida contra o computador", gResign.botGame.status === "finished" && gResign.botGame.endReason === "resign");
+  const playersAfterGuest = (await api("/api/health")).players;
+  check("visitante: jogar sem cadastro não cria conta nem entra no ranking", playersAfterGuest === playersBeforeGuest, `jogadores antes=${playersBeforeGuest} depois=${playersAfterGuest}`);
+  check("visitante: a tela de login tem o botão 'Jogar sem cadastro' e a tela de visitante tem o convite para criar conta", home.includes("Jogar sem cadastro") && home.includes("guestBtn") && home.includes("renderGuest") && home.includes("Criar conta grátis") && home.includes("xg-guest-mode"));
 
   // Tabuleiro virado para quem joga de pretas (o treinador jogou de
   // pretas e via as peças brancas embaixo): renderGame vira o tabuleiro

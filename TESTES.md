@@ -2,12 +2,28 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 115/115 testes passaram
+## Resultado: 144/144 testes passaram
 
+- Ranking salvo a cada partida: o fim da partida grava logo no disco
+  (Elo com K da FIDE, vitórias/empates/derrotas e delta de Elo), não só
+  na memória. A causa encontrada: o fim por tempo (bandeira) só era
+  descoberto ao ler a partida (GET /api/game ou /api/lobby), um caminho
+  de leitura que nunca gravava — o Elo/V/D vivia só na memória e
+  perdia-se no reinício. Agora `applyResult` grava logo no fim da
+  partida, o que cobre desistência, xeque-mate, empate por acordo, fim
+  por tempo e partidas de torneio (o computador continua sem mexer no
+  ranking). Testes novos: após cada tipo de fim, o `data.json` lido de
+  novo tem o Elo, V/E/D e delta guardados (o que um servidor reiniciado
+  carregaria); o fim por tempo é testado de verdade com Bullet 1+0
+  (espera ~62 s pela bandeira cair) e não é aplicado duas vezes; o
+  torneio Suíço é jogado até ao fim (3 rodadas) e o disco tem o
+  resultado, o delta e os pontos do torneio.
 - Tabuleiro virado para quem joga de pretas (online e contra o computador): as pretas ficam embaixo, as brancas em cima; coordenadas (letras/números) acompanham a virada; o relógio do jogador fica embaixo; quem só assiste vê do lado das brancas.
 - Som nos lances (WebAudio, sem ficheiros): clique no lance, som grave na captura, dois tons no xeque/xeque-mate; botão 🔊/🔇 no jogo, escolha guardada no aparelho.
 - Layout no PC: tabuleiro menor (máx. 460px, limitado pela altura da janela) para caber com os relógios sem rolar; no celular o tamanho não mudou (até 420px).
 - Computador joga em todos os níveis e cores: joga primeiro quando é de brancas e responde a cada lance do jogador (sequência de 4 lances testada), com e sem relógio.
+- SEO/Google: meta tags (título, descrição, Open Graph, Twitter card, canonical), robots.txt (permite tudo, aponta o sitemap) e sitemap.xml (/, privacidade, termos) servidos com o MIME certo; LEIA-ME.md secção 8 explica o registo no Search Console.
+- Jogar sem cadastro (visitante): botão na tela de login abre a tela de visitante; dá para jogar contra o computador sem conta, sem Elo e sem ranking (identificado só pelo guestId do aparelho); o jogo de um visitante não pode ser mexido por outro aparelho; a tela de visitante convida a criar conta para jogar online.
 
 - Saúde da API, registro de 2 jogadores, login com senha errada recusado.
 - Conta nova "Kaique" é jogador normal: começa com 1200 Elo, sem título; o botão "Restaurar fundador" no Perfil volta a pôr 2500 Elo e o título XGM (outra conta não consegue restaurar).

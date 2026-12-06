@@ -143,3 +143,38 @@ passa seu login do Google por esse fluxo. **Não envie sua senha em chat**
 | `capacitor.config.json` | Empacotar para iOS/Android |
 | `test.js` | Testes automáticos |
 | `APP-STORE.md` | Checklist da App Store e do Google Play |
+| `public/robots.txt` | Diz ao Google o que pode indexar; aponta o sitemap |
+| `public/sitemap.xml` | Lista das páginas públicas para o Google |
+
+## 8. Cadastrar o site no Google (Search Console, grátis)
+
+O site já está preparado: título e descrição em português, Open Graph,
+`robots.txt` e `sitemap.xml`. Falta só o Kaique registar o site no
+Google Search Console (é o painel do Google que diz se o site aparece
+nas buscas). A Muse não consegue fazer isso no lugar dele, porque
+precisa do login Google dele.
+
+1. Abra https://search.google.com/search-console e entre com o seu
+   Google (kaiquejosuedsf@gmail.com).
+2. Clique em **Adicionar propriedade** (ou "Add property") e escolha
+   **Prefixo do URL**. Digite exatamente:
+   `https://xeque-global.onrender.com/` e confirme.
+3. O Google vai pedir para provar que o site é seu. Escolha a opção
+   **Tag HTML** (meta tag). Ele vai dar um código parecido com
+   `<meta name="google-site-verification" content="CÓDIGO">`.
+4. Copie essa meta tag e cole no `public/index.html`, no lugar do
+   comentário que diz "Verificação do Google Search Console" (logo
+   abaixo do título da página). Suba a mudança para o GitHub — o
+   Render atualiza o site sozinho em alguns minutos.
+5. Volte ao Search Console e clique em **Verificar**. Se der certo,
+   o Google confirma que o site é seu.
+6. No menu do Search Console, abra **Sitemaps** e envie
+   `https://xeque-global.onrender.com/sitemap.xml`.
+7. Para acelerar, abra **Inspecionar URL**, digite
+   `https://xeque-global.onrender.com/` e clique em
+   **Solicitar indexação**.
+
+Depois disso, o Google leva de algumas horas a alguns dias para
+mostrar o site nas buscas por "Xeque Global" e "xadrez online".
+O site continua aberto para todo mundo mesmo antes de aparecer no
+Google: qualquer pessoa entra pelo link e cria a conta dentro do site.
