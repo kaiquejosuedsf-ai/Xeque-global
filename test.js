@@ -4,8 +4,9 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas } from "./server.js";
 import fs from "node:fs";
+import WebSocket from "ws";
 const BASE = process.env.BASE || "http://localhost:3000";
 // O que está gravado no disco (data.json, quando não há DATABASE_URL) —
 // é o que um servidor reiniciado carregaria. Ler o ficheiro de novo é a
@@ -22,6 +23,8 @@ async function api(path, opts = {}) {
   return j;
 }
 const post = (p, b, token) => api(p, { method: "POST", body: JSON.stringify(b || {}), token });
+// Partida ativa de um jogador no lobby (myGameId); null se não está a jogar.
+const dbGamesLive = (lobby) => (lobby.myGameId ? { gameId: lobby.myGameId } : null);
 const tag = Date.now().toString(36);
 const u1 = "TesteA" + tag, u2 = "TesteB" + tag;
 let t1, t2, gameId;
@@ -106,6 +109,46 @@ try {
   check("login com senha errada é recusado", bad);
   const noAcct = await post("/api/login", { username: "Ninguem" + tag, password: "qualquer" }).then(() => "").catch((e) => e.message);
   check("login de conta inexistente avisa que a conta não existe (não erro genérico)", noAcct.includes("não existe neste servidor") && noAcct.includes("crie a conta novamente"));
+  // Jogadores online: quem chama a API com token conta como online; cada
+  // jogador conta uma só vez, mesmo com várias abas; o visitante (sem
+  // conta) conta à parte. Sem atividade por 2 minutos, sai da conta.
+  const onlineBefore = (await api("/api/health")).online;
+  const guestsBefore = (await api("/api/health")).onlineGuests;
+  await api("/api/lobby", { token: t1 });
+  await api("/api/lobby", { token: t2 });
+  const onlineAfter = await api("/api/health");
+  check("online: dois jogadores ligados contam 2", onlineAfter.online === onlineBefore + 2 && onlineAfter.onlineGuests === guestsBefore, `online=${onlineAfter.online} (antes ${onlineBefore})`);
+  await api("/api/lobby", { token: t1 }); // segunda aba do mesmo jogador
+  const onlineDup = (await api("/api/health")).online;
+  check("online: o mesmo jogador em duas abas conta só 1", onlineDup === onlineBefore + 2, `online=${onlineDup}`);
+  const lobbyOnline = await api("/api/lobby", { token: t1 });
+  check("online: /api/lobby devolve onlineCount igual ao /api/health", lobbyOnline.onlineCount === onlineDup && lobbyOnline.onlineGuests === guestsBefore, `lobby=${lobbyOnline.onlineCount}`);
+  const guestOnlineId = "g-" + tag + "online1";
+  await api(`/api/lobby?guestId=${guestOnlineId}`);
+  const onlineGuest = await api("/api/health");
+  check("online: visitante conta à parte (onlineGuests +1, jogadores sem mudar)", onlineGuest.onlineGuests === guestsBefore + 1 && onlineGuest.online === onlineBefore + 2, `visitantes=${onlineGuest.onlineGuests} jogadores=${onlineGuest.online}`);
+  // WebSocket: dois jogadores novos (sem nenhuma chamada REST) contam só
+  // pela ligação, e a segunda ligação do mesmo jogador não duplica.
+  const rOn3 = await post("/api/register", { username: "OnlineC" + tag, password: "senha123" });
+  const rOn4 = await post("/api/register", { username: "OnlineD" + tag, password: "senha123" });
+  const wsBase = BASE.replace(/^http/, "ws") + "/ws";
+  const openWs = (token) => new Promise((resolve, reject) => { const ws = new WebSocket(wsBase); ws.on("open", () => { ws.send(JSON.stringify({ type: "presence", token })); resolve(ws); }); ws.on("error", reject); });
+  const wsA = await openWs(rOn3.token), wsB = await openWs(rOn4.token);
+  await new Promise((r) => setTimeout(r, 300));
+  const onlineWs = (await api("/api/health")).online;
+  check("online: dois jogadores ligados por WebSocket contam 2", onlineWs === onlineBefore + 4, `online=${onlineWs} (antes ${onlineBefore})`);
+  const wsA2 = await openWs(rOn3.token); // segunda aba do mesmo jogador
+  await new Promise((r) => setTimeout(r, 300));
+  const onlineWsDup = (await api("/api/health")).online;
+  check("online: o mesmo jogador com dois WebSockets conta só 1", onlineWsDup === onlineBefore + 4, `online=${onlineWsDup}`);
+  wsA.close(); wsB.close(); wsA2.close();
+  // Expirar: sem esperar 2 minutos de verdade — o relógio simulado prova
+  // que a atividade velha sai da conta (funções puras sobre o mapa).
+  touchPresence(999001, null, 1000);
+  touchPresence(null, "g-fake-guest-999", 1000);
+  check("online: atividade recente conta (jogador e visitante)", onlineCounts(1000).players === 1 && onlineCounts(1000).guests === 1);
+  check("online: depois de 2 minutos sem atividade o número cai", onlineCounts(1000 + ONLINE_WINDOW_MS + 1).players === 0 && onlineCounts(1000 + ONLINE_WINDOW_MS + 1).guests === 0, `janela=${ONLINE_WINDOW_MS}ms`);
+
   const founder = await post("/api/register", { username: "KaiqueTeste" + tag, password: "senha123" });
   check("conta nova Kaique é jogador normal: começa com 1200 Elo, sem título", founder.profile.rating === 1200 && !founder.profile.title, `Elo=${founder.profile.rating}`);
   const restoreOther = await post("/api/founder/restore", {}, t1).then(() => false).catch(() => true);
@@ -280,7 +323,7 @@ try {
   check("torneio sem relógio é criado", !!tourNone.tournament?.id && tourNone.tournament.timeControl === "none");
 
   const tr = await api("/api/training", { token: t1 });
-  check("treino: 5 problemas do dia + acervo de 12", tr.daily.length === 5 && tr.catalog.length === 12);
+  check("treino: 5 problemas do dia locais + acervo de 12 (o do Lichess vai à frente quando o Lichess responde)", tr.catalog.length === 12 && tr.daily.filter((p) => !p.source).length === 5, `diários=${tr.daily.length} locais=${tr.daily.filter((p) => !p.source).length}`);
   const learn = await api("/api/learn");
   check("aprender a jogar: 6 peças + 7 aberturas", learn.pieces.length === 6 && learn.openings.length === 7);
   const hint = await api(`/api/puzzle-hint?puzzleId=mate-pastor&moveIndex=0`);
@@ -293,6 +336,41 @@ try {
   check("dica: espeto de torre diz 'Torre de e1 para e5' (Te5+, ganha a dama)", hintEspeto.from === "e1" && hintEspeto.to === "e5" && hintEspeto.pieceLabel === "Torre", `de ${hintEspeto.from} para ${hintEspeto.to}`);
   const hintGarfo = await api(`/api/puzzle-hint?puzzleId=garfo-cavalo&moveIndex=0`);
   check("dica: garfo de cavalo diz 'Cavalo de e6 para c7'", hintGarfo.from === "e6" && hintGarfo.to === "c7" && hintGarfo.pieceLabel === "Cavalo", `de ${hintGarfo.from} para ${hintGarfo.to}`);
+
+  // Problema do dia do Lichess (só a API oficial e pública, sem login).
+  // Resposta real do /api/puzzle/daily: FEN da posição + solução em UCI.
+  const lichessSample = {
+    game: { id: "2rAPoLfe", pgn: "e4 d5 exd5 Qxd5 Nc3 Qa5 Nf3 Nf6 d3 Bf5 Be2 e6 O-O Bd6 Bd2 Bg4 Nd4", clock: "10+5" },
+    puzzle: { id: "DWjND", rating: 2045, plays: 47032, solution: ["a5e5", "g2g3", "e5d4"], themes: ["opening", "short", "advantage"], fen: "rn2k2r/ppp2ppp/3bpn2/q7/3N2b1/2NP4/PPPBBPPP/R2Q1RK1 b kq - 1 1", initialPly: 16 },
+  };
+  const lp = lichessDailyToPuzzle(lichessSample, "2026-12-06");
+  check("lichess: resposta do /api/puzzle/daily vira problema do site (FEN + solução em SAN)", !!lp && lp.id === "lichess-daily-2026-12-06" && lp.title === "Problema do dia — Lichess" && lp.source === "Lichess" && lp.fen === lichessSample.puzzle.fen && JSON.stringify(lp.solution) === JSON.stringify(["Qe5", "g3", "Qxd4"]), `solução=${lp?.solution?.join(" ")}`);
+  const lpNoFen = lichessDailyToPuzzle({ game: lichessSample.game, puzzle: { ...lichessSample.puzzle, fen: undefined } }, "2026-12-06");
+  check("lichess: sem FEN na resposta, usa a posição final do PGN", !!lpNoFen && lpNoFen.fen.split(" ").slice(0, 4).join(" ") === lichessSample.puzzle.fen.split(" ").slice(0, 4).join(" "));
+  check("lichess: resposta sem solução é recusada", lichessDailyToPuzzle({ game: { pgn: "e4 e5" }, puzzle: { solution: [] } }, "2026-12-06") === null);
+  // Cache: busca uma vez por dia; no dia seguinte busca de novo; se o
+  // Lichess falha, volta null (os problemas locais continuam).
+  let lichessCalls = 0;
+  const fakeFetch = async () => { lichessCalls++; return lichessSample; };
+  const lp1 = await getLichessDailyPuzzle("2026-12-06", fakeFetch);
+  const lp2 = await getLichessDailyPuzzle("2026-12-06", fakeFetch);
+  check("lichess: busca uma vez por dia e guarda em cache", lichessCalls === 1 && lp1?.id === lp2?.id, `chamadas=${lichessCalls}`);
+  const lp3 = await getLichessDailyPuzzle("2026-12-07", fakeFetch);
+  check("lichess: no dia seguinte busca de novo", lichessCalls === 2 && lp3?.id === "lichess-daily-2026-12-07", `chamadas=${lichessCalls}`);
+  const lpFail = await getLichessDailyPuzzle("2026-12-08", async () => { throw new Error("Lichess fora do ar"); });
+  check("lichess: se o Lichess falha, volta null (fallback para os locais)", lpFail === null);
+  // Ao vivo: o Treino mostra o problema do dia do Lichess com a origem
+  // marcada, e a dica funciona como nos problemas locais. Se o Lichess
+  // estiver fora do ar, os 5 locais continuam.
+  const trLichess = await api("/api/training", { token: t1 });
+  const lpLive = trLichess.daily.find((p) => p.source === "Lichess");
+  if (lpLive) {
+    check("lichess: problema do dia aparece no Treino com origem marcada", lpLive.id === `lichess-daily-${trLichess.dateKey}` && lpLive.title === "Problema do dia — Lichess", `id=${lpLive.id}`);
+    const hintLp = await api(`/api/puzzle-hint?puzzleId=${lpLive.id}&moveIndex=0`);
+    check("lichess: dica do problema do dia funciona como nos locais", !!hintLp.from && !!hintLp.to && hintLp.pieceLabel, `dica ${hintLp.from}→${hintLp.to}`);
+  } else {
+    check("lichess: se o Lichess falha, os problemas diários locais continuam (5)", trLichess.daily.length === 5, `diários=${trLichess.daily.length}`);
+  }
 
   const tour = await post("/api/tournaments", { name: "Teste Mensal", format: "suico", variant: "padrao", timeControl: "3+2", spots: 4 }, t1);
   check("torneio criado (Suíço, 4 vagas)", !!tour.tournament?.id);
@@ -346,37 +424,152 @@ try {
 
   // Torneios automáticos de hora em hora: 7 torneios (Bullet 1+0, Blitz
   // 3+0, Blitz 3+2, Blitz 5+0, Rápidas 10+5, Chess960 Blitz 3+2,
-  // Australiana Blitz 5+0), Suíço, 8 vagas, a cada hora cheia.
+  // Australiana Blitz 5+0), Suíço, 8 vagas, a cada hora cheia — e mais 1
+  // arena automática por hora (Blitz 3+0, 60 min, 16 vagas).
   const hourSpecs = HOURLY_TOURNAMENTS.map((s) => s.timeControl + "/" + s.variant).sort().join(",");
   check("hora em hora: 7 torneios com os ritmos certos (inclui Blitz 3+0, o que mais jogam)", HOURLY_TOURNAMENTS.length === 7 && hourSpecs === "1+0/padrao,10+5/padrao,3+0/padrao,3+2/chess960,3+2/padrao,5+0/australiana,5+0/padrao", hourSpecs);
   const fakeHourly = { players: [1, 2, 3, 4, 5, 6, 7, 8].map((id) => ({ id, rating: 1200 + id * 10 })), games: [], tournaments: [], nextTournamentId: 1, nextGameId: 1 };
   const hourStart = nextHourMs(Date.now());
-  check("hora em hora: cria 7 torneios Suíço, 8 vagas, com início na próxima hora cheia", createHourlyTournaments(fakeHourly, hourStart) === 7 && fakeHourly.tournaments.length === 7 && fakeHourly.tournaments.every((t) => t.format === "suico" && t.spots === 8 && t.status === "inscricoes" && t.startsAt === hourStart && t.auto === true));
-  check("hora em hora: criar duas vezes para a mesma hora não duplica", createHourlyTournaments(fakeHourly, hourStart) === 0 && fakeHourly.tournaments.length === 7);
-  check("hora em hora: hora diferente cria outros 7", createHourlyTournaments(fakeHourly, hourStart + 3600000) === 7 && fakeHourly.tournaments.length === 14);
+  check("hora em hora: cria 7 torneios Suíço, 8 vagas, + 1 arena 60 min, 16 vagas, com início na próxima hora cheia", createHourlyTournaments(fakeHourly, hourStart) === 8 && fakeHourly.tournaments.length === 8 && fakeHourly.tournaments.slice(0, 7).every((t) => t.format === "suico" && t.spots === 8 && t.status === "inscricoes" && t.startsAt === hourStart && t.auto === true) && fakeHourly.tournaments[7].format === "arena" && fakeHourly.tournaments[7].spots === 16 && fakeHourly.tournaments[7].timeControl === "3+0" && fakeHourly.tournaments[7].endsAt === hourStart + ARENA_DURATION_MS && fakeHourly.tournaments[7].durationMs === ARENA_DURATION_MS);
+  check("hora em hora: criar duas vezes para a mesma hora não duplica", createHourlyTournaments(fakeHourly, hourStart) === 0 && fakeHourly.tournaments.length === 8);
+  check("hora em hora: hora diferente cria outros 8", createHourlyTournaments(fakeHourly, hourStart + 3600000) === 8 && fakeHourly.tournaments.length === 16);
   const fakeSettle = { players: [1, 2, 3, 4, 5, 6].map((id) => ({ id, rating: 1300 })), games: [], tournaments: [], nextTournamentId: 1, nextGameId: 1 };
   const pastHour = hourStartMs(Date.now());
   createHourlyTournaments(fakeSettle, pastHour);
   fakeSettle.tournaments[0].players = [1, 2, 3, 4]; fakeSettle.tournaments[0].standings = { 1: 0, 2: 0, 3: 0, 4: 0 };
   fakeSettle.tournaments[1].players = [1, 2]; fakeSettle.tournaments[1].standings = { 1: 0, 2: 0 };
+  fakeSettle.tournaments[7].players = [5, 6]; fakeSettle.tournaments[7].standings = { 5: 0, 6: 0 };
   fakeSettle.tournaments.push({ id: 99, name: "Manual", format: "suico", variant: "padrao", timeControl: "5+0", spots: 8, players: [1, 2], creatorId: 1, status: "inscricoes", standings: { 1: 0, 2: 0 }, history: {}, currentRound: 0, pairings: [], championId: null, startsAt: pastHour, createdAt: Date.now() });
   const settled = settleHourlyTournaments(fakeSettle, Date.now());
-  check("hora em hora: com 4+ jogadores o torneio começa na hora cheia (2 partidas)", settled.started === 1 && fakeSettle.tournaments[0].status === "em-andamento" && fakeSettle.tournaments[0].pairings.length === 2 && fakeSettle.games.length === 2, `iniciados=${settled.started}`);
+  check("hora em hora: com 4+ jogadores o torneio começa na hora cheia (2 partidas)", settled.started === 2 && fakeSettle.tournaments[0].status === "em-andamento" && fakeSettle.tournaments[0].pairings.length === 2 && fakeSettle.games.length === 3, `iniciados=${settled.started}`);
+  check("hora em hora: a arena começa na hora cheia com só 2 jogadores (1 partida)", fakeSettle.tournaments[7].status === "em-andamento" && fakeSettle.tournaments[7].pairings.length === 1 && fakeSettle.tournaments[7].endsAt === pastHour + ARENA_DURATION_MS, `arena=${fakeSettle.tournaments[7].status}`);
   check("hora em hora: com menos de 4 o torneio daquela hora é cancelado", settled.cancelled === 6 && fakeSettle.tournaments.slice(1, 7).every((t) => t.status === "cancelado"), `cancelados=${settled.cancelled}`);
-  check("hora em hora: torneio manual não é afetado (nem começa, nem cancela)", fakeSettle.tournaments[7].status === "inscricoes");
+  check("hora em hora: torneio manual não é afetado (nem começa, nem cancela)", fakeSettle.tournaments[8].status === "inscricoes");
   const toursHourly = await api("/api/tournaments");
   // Só contam os com inscrições abertas: os de horas passadas já foram
   // começados ou cancelados, por isso a contagem não depende da hora em
   // que a corrida de testes começou.
   const autoHourly = toursHourly.tournaments.filter((t) => t.auto && t.status === "inscricoes");
   const autoStarts = [...new Set(autoHourly.map((t) => t.startsAt))];
-  check("hora em hora: o servidor cria os 7 torneios da próxima hora (ao vivo)", autoHourly.length === 7 && autoHourly.every((t) => t.format === "suico" && t.spots === 8 && t.status === "inscricoes"), `auto=${autoHourly.length}`);
-  check("hora em hora: os 7 começam juntos numa hora cheia futura", autoStarts.length === 1 && autoStarts[0] % 3600000 === 0 && autoStarts[0] > Date.now() && autoStarts[0] <= Date.now() + 3600000, `início=${autoStarts[0] ? new Date(autoStarts[0]).toISOString() : "?"}`);
-  check("hora em hora: os 7 têm os ritmos/variantes certos (inclui Blitz 3+0)", autoHourly.map((t) => t.timeControl + "/" + t.variant).sort().join(",") === "1+0/padrao,10+5/padrao,3+0/padrao,3+2/chess960,3+2/padrao,5+0/australiana,5+0/padrao");
+  check("hora em hora: o servidor cria os 7 torneios + 1 arena da próxima hora (ao vivo)", autoHourly.length === 8 && autoHourly.filter((t) => t.format === "suico").length === 7 && autoHourly.filter((t) => t.format === "arena").length === 1 && autoHourly.every((t) => t.status === "inscricoes"), `auto=${autoHourly.length}`);
+  check("hora em hora: os 8 começam juntos numa hora cheia futura", autoStarts.length === 1 && autoStarts[0] % 3600000 === 0 && autoStarts[0] > Date.now() && autoStarts[0] <= Date.now() + 3600000, `início=${autoStarts[0] ? new Date(autoStarts[0]).toISOString() : "?"}`);
+  check("hora em hora: os 8 têm os ritmos/variantes certos (inclui Blitz 3+0 e a arena 3+0)", autoHourly.map((t) => t.timeControl + "/" + t.variant).sort().join(",") === "1+0/padrao,10+5/padrao,3+0/padrao,3+0/padrao,3+2/chess960,3+2/padrao,5+0/australiana,5+0/padrao");
   const hourlyJoin = await post("/api/tournaments/join", { tournamentId: autoHourly[0].id }, t2);
   check("hora em hora: dá para se inscrever num torneio de hora em hora", hourlyJoin.tournament.players.includes(r2.profile.id));
   const lobbyTc2 = await api("/api/lobby", { token: t1 });
   check("ritmo novo: Blitz 3+0 na lista de ritmos (o que mais jogam)", lobbyTc2.timeControls.some((t) => t.key === "3+0" && t.label === "Blitz 3+0"));
+
+  // Arena (estilo Lichess): 60 min, entra-se a qualquer momento, várias
+  // partidas seguidas, vitória 2 pontos, empate 1, derrota 0, pontos a
+  // dobrar (4) a partir de 2 vitórias seguidas, classificação por
+  // pontos (desempate por vitórias), pausa/sair/voltar, pódio no fim.
+  check("arena: duração fixa de 60 minutos", ARENA_DURATION_MS === 3600000);
+  check("arena: pontos — vitória 2, empate 1, derrota 0", arenaResultPoints("1-0", 0, 0).whitePoints === 2 && arenaResultPoints("1-0", 0, 0).blackPoints === 0 && arenaResultPoints("1/2-1/2", 0, 0).whitePoints === 1 && arenaResultPoints("1/2-1/2", 0, 0).blackPoints === 1 && arenaResultPoints("0-1", 0, 0).blackPoints === 2 && arenaResultPoints("0-1", 0, 0).whitePoints === 0);
+  check("arena: sequência — 2 vitórias seguidas dão 4 pontos (dobro)", arenaResultPoints("1-0", 1, 0).whitePoints === 4 && arenaResultPoints("0-1", 0, 1).blackPoints === 4 && arenaResultPoints("1-0", 0, 0).whitePoints === 2, `1ª=${arenaResultPoints("1-0", 0, 0).whitePoints} 2ª=${arenaResultPoints("1-0", 1, 0).whitePoints}`);
+  check("arena: empate quebra a sequência", arenaResultPoints("1/2-1/2", 2, 0).whiteStreak === 0 && arenaResultPoints("1/2-1/2", 0, 2).blackStreak === 0);
+  const fakeArena = { players: [1, 2, 3, 4].map((id) => ({ id, rating: 1200 })), games: [], tournaments: [], nextTournamentId: 1, nextGameId: 1 };
+  const arenaT = { id: 1, format: "arena", variant: "padrao", timeControl: "3+0", spots: 16, players: [1, 2, 3, 4], status: "em-andamento", standings: { 1: 0, 2: 0, 3: 0, 4: 0 }, history: {}, pairings: [], arenaStats: {}, paused: {}, endsAt: Date.now() + ARENA_DURATION_MS };
+  fakeArena.tournaments.push(arenaT);
+  check("arena: pareamento contínuo — 4 livres viram 2 partidas logo", pairArenaGames(arenaT, fakeArena) === 2 && fakeArena.games.length === 2 && arenaT.pairings.length === 2);
+  check("arena: com todos ocupados não emparelha mais ninguém", pairArenaGames(arenaT, fakeArena) === 0);
+  arenaT.players.push(5); fakeArena.players.push({ id: 5, rating: 1200 }); arenaT.standings[5] = 0;
+  check("arena: jogador ímpar fica sem par até alguém ficar livre", pairArenaGames(arenaT, fakeArena) === 0);
+  fakeArena.games[0].status = "finished";
+  check("arena: ao terminar uma partida, os livres emparelham logo (continuidade)", pairArenaGames(arenaT, fakeArena) === 1 && fakeArena.games.length === 3);
+  check("arena: classificação por pontos, desempate por vitórias", JSON.stringify(arenaStandings({ players: [1, 2, 3], standings: { 1: 2, 2: 2, 3: 4 }, arenaStats: { 1: { wins: 1, streak: 1 }, 2: { wins: 0, streak: 0 }, 3: { wins: 2, streak: 2 } } }).map((s) => s.id)) === "[3,1,2]");
+  const endedArena = { players: [1, 2], standings: { 1: 6, 2: 2 }, arenaStats: { 1: { wins: 3, streak: 0 }, 2: { wins: 1, streak: 0 } }, format: "arena", status: "em-andamento", endsAt: Date.now() - 1000 };
+  const settleFake = { players: [{ id: 1, rating: 1200 }, { id: 2, rating: 1200 }], games: [], tournaments: [endedArena] };
+  check("arena: ao acabar o tempo, fecha com pódio (campeão é quem tem mais pontos)", settleArenas(settleFake, Date.now()) === true && endedArena.status === "encerrado" && endedArena.championId === 1);
+  const runningArena = { players: [1, 2], standings: { 1: 0, 2: 0 }, arenaStats: {}, format: "arena", status: "em-andamento", endsAt: Date.now() + ARENA_DURATION_MS, history: {}, pairings: [] };
+  const settleFake2 = { players: [{ id: 1, rating: 1200 }, { id: 2, rating: 1200 }], games: [], tournaments: [runningArena], nextGameId: 1 };
+  check("arena: settle emparelha livres da arena a decorrer", settleArenas(settleFake2, Date.now()) === true && settleFake2.games.length === 1);
+
+  // Arena ao vivo: criar, começar, jogar, ver pontos e sequência,
+  // pausar/voltar, entrar a meio, sair, e o pódio no fim.
+  const aU = ["ArenaA", "ArenaB", "ArenaC", "ArenaD"].map((n) => n + tag);
+  const aR = [], aT = [];
+  for (const n of aU) { const r = await post("/api/register", { name: n, password: "segredo123" }); aR.push(r); aT.push(r.token); }
+  const tokById = Object.fromEntries(aR.map((r) => [r.profile.id, r.token]));
+  const a1 = aR[0].profile.id, a2 = aR[1].profile.id, a3 = aR[2].profile.id, a4 = aR[3].profile.id;
+  const arenaCreate = await post("/api/tournaments", { name: "Arena Teste " + tag, format: "arena", variant: "padrao", timeControl: "3+0", spots: 16 }, aT[0]);
+  check("arena: criar arena (formato novo, 60 min, 16 vagas)", arenaCreate.tournament.format === "arena" && arenaCreate.tournament.durationMs === ARENA_DURATION_MS && arenaCreate.tournament.endsAt === null && arenaCreate.tournament.players.includes(a1));
+  const arenaId = arenaCreate.tournament.id;
+  for (const tok of [aT[1], aT[2], aT[3]]) await post("/api/tournaments/join", { tournamentId: arenaId }, tok);
+  const arenaStart = await post("/api/tournaments/start", { tournamentId: arenaId }, aT[0]);
+  check("arena: começa com 2+ jogadores e emparelha logo 2 partidas", arenaStart.tournament.status === "em-andamento" && arenaStart.tournament.pairings.length === 2 && arenaStart.tournament.endsAt > Date.now() && arenaStart.tournament.endsAt <= Date.now() + ARENA_DURATION_MS);
+  const arenaView = (await api("/api/tournaments")).tournaments.find((x) => x.id === arenaId);
+  check("arena: GET /api/tournaments mostra emparelhamentos com nomes e classificação com vitórias", arenaView.pairings.length === 2 && arenaView.pairings.every((p) => p.whiteName && p.blackName && p.gameId) && arenaView.standings.length === 4 && arenaView.standings.every((s) => "wins" in s && "streak" in s));
+  const lobbyA1 = await api("/api/lobby", { token: aT[0] });
+  const gAb = dbGamesLive(lobbyA1, a1);
+  check("arena: jogador emparelhado tem partida ativa no lobby", !!gAb);
+  // A1 ganha a sua partida (o adversário desiste) e fica logo com outra.
+  const gAbId = gAb.gameId;
+  const gAbState = (await api(`/api/game?id=${gAbId}`, { token: aT[0] })).game;
+  const loserTok = gAbState.white.id === a1 ? tokById[gAbState.black.id] : tokById[gAbState.white.id];
+  await post("/api/resign", { gameId: gAbId }, loserTok);
+  const arenaAfterWin = (await api("/api/tournaments")).tournaments.find((x) => x.id === arenaId);
+  const stA1 = arenaAfterWin.standings.find((s) => s.name === aU[0]);
+  check("arena: vitória vale 2 pontos e 1 vitória na classificação", stA1.points === 2 && stA1.wins === 1 && stA1.streak === 1, `pts=${stA1.points} V=${stA1.wins}`);
+  const lobbyA1b = await api("/api/lobby", { token: aT[0] });
+  check("arena: depois de ganhar, fica logo com outra partida (pareamento contínuo)", !!dbGamesLive(lobbyA1b, a1));
+  // A1 ganha a segunda seguida: 4 pontos (dobro) e sequência 2.
+  const g2 = dbGamesLive(lobbyA1b, a1);
+  const g2State = (await api(`/api/game?id=${g2.gameId}`, { token: aT[0] })).game;
+  const loser2 = g2State.white.id === a1 ? tokById[g2State.black.id] : tokById[g2State.white.id];
+  await post("/api/resign", { gameId: g2.gameId }, loser2);
+  const arenaAfterWin2 = (await api("/api/tournaments")).tournaments.find((x) => x.id === arenaId);
+  const stA1b = arenaAfterWin2.standings.find((s) => s.name === aU[0]);
+  check("arena: 2ª vitória seguida vale 4 pontos (total 6) e sequência 2", stA1b.points === 6 && stA1b.wins === 2 && stA1b.streak === 2, `pts=${stA1b.points} V=${stA1b.wins} seq=${stA1b.streak}`);
+  // Pausar: numa arena de 3, um fica livre — é esse que pausa e volta.
+  const bU = ["ArenaE", "ArenaF", "ArenaG"].map((n) => n + tag);
+  const bR = [], bT = [];
+  for (const n of bU) { const r = await post("/api/register", { name: n, password: "segredo123" }); bR.push(r); bT.push(r.token); }
+  const bTokById = Object.fromEntries(bR.map((r) => [r.profile.id, r.token]));
+  const b1 = bR[0].profile.id, b2 = bR[1].profile.id, b3 = bR[2].profile.id;
+  const arena2Create = await post("/api/tournaments", { name: "Arena Pausa " + tag, format: "arena", variant: "padrao", timeControl: "3+0", spots: 16 }, bT[0]);
+  const arena2Id = arena2Create.tournament.id;
+  for (const tok of [bT[1], bT[2]]) await post("/api/tournaments/join", { tournamentId: arena2Id }, tok);
+  const arena2Start = await post("/api/tournaments/start", { tournamentId: arena2Id }, bT[0]);
+  check("arena: arena de 3 começa com 1 partida (um fica livre)", arena2Start.tournament.pairings.length === 1);
+  const inGameIds = new Set(arena2Start.tournament.pairings.flatMap((p) => [p.whiteId, p.blackId]));
+  const freeId = [b1, b2, b3].find((id) => !inGameIds.has(id));
+  const freeTok = bTokById[freeId];
+  await post("/api/tournaments/pause", { tournamentId: arena2Id, paused: true }, freeTok);
+  const pausedView = (await api("/api/tournaments", { token: freeTok })).tournaments.find((x) => x.id === arena2Id);
+  check("arena: pausar tira o jogador do emparelhamento (só 1 partida ativa)", pausedView.pairings.length === 1 && pausedView.myPaused === true, `partidas=${pausedView.pairings.length}`);
+  const lobbyFree = await api("/api/lobby", { token: freeTok });
+  check("arena: jogador em pausa não tem partida ativa", !dbGamesLive(lobbyFree));
+  // Termina a partida dos outros dois: quem está em pausa continua sem par.
+  const gArenaOther = pausedView.pairings[0];
+  const gArenaOtherState = (await api(`/api/game?id=${gArenaOther.gameId}`, { token: bT[0] })).game;
+  await post("/api/resign", { gameId: gArenaOther.gameId }, bTokById[gArenaOtherState.white.id]);
+  const lobbyFreeB = await api("/api/lobby", { token: freeTok });
+  check("arena: em pausa, mesmo com jogadores livres, não é emparelhado", !dbGamesLive(lobbyFreeB));
+  const resumed = await post("/api/tournaments/pause", { tournamentId: arena2Id, paused: false }, freeTok);
+  check("arena: voltar a jogar tira a pausa", !resumed.tournament.paused?.[freeId]);
+  // Sair: um 4º jogador entra a meio e fica logo com partida (com o
+  // jogador livre); com partida ativa não pode sair; depois de a
+  // terminar (com o adversário em pausa, fica sem par) já pode sair.
+  const b4r = await post("/api/register", { name: "ArenaH" + tag, password: "segredo123" });
+  const b4 = b4r.profile.id, b4Tok = b4r.token;
+  await post("/api/tournaments/join", { tournamentId: arena2Id }, b4Tok);
+  const arena2Mid = (await api("/api/tournaments")).tournaments.find((x) => x.id === arena2Id);
+  check("arena: entrar a meio (enquanto dura) é possível", arena2Mid.players.includes(b4));
+  const lobbyB4 = await api("/api/lobby", { token: b4Tok });
+  check("arena: quem entra a meio é emparelhado logo", !!dbGamesLive(lobbyB4));
+  const leaveBusy = await post("/api/tournaments/leave", { tournamentId: arena2Id }, b4Tok).catch((e) => e);
+  check("arena: com partida ativa não se sai (termina primeiro)", leaveBusy instanceof Error);
+  await post("/api/tournaments/pause", { tournamentId: arena2Id, paused: true }, freeTok);
+  const gB4 = dbGamesLive(lobbyB4);
+  await post("/api/resign", { gameId: gB4.gameId }, b4Tok);
+  const left = await post("/api/tournaments/leave", { tournamentId: arena2Id }, b4Tok);
+  check("arena: sair tira o jogador e apaga os pontos dele", !left.tournament.players.includes(b4) && !(b4 in left.tournament.standings));
+  const leftAgain = await post("/api/tournaments/leave", { tournamentId: arena2Id }, b4Tok).catch((e) => e);
+  check("arena: quem já saiu não sai outra vez", leftAgain instanceof Error);
+  const pausedNonArena = await post("/api/tournaments/pause", { tournamentId: tour.tournament.id, paused: true }, t1).catch((e) => e);
+  check("arena: pausar só existe na arena (torneio Suíço recusa)", pausedNonArena instanceof Error);
+  const arenaHome = await fetch(BASE + "/").then((r) => r.text());
+  check("arena: aba Torneios tem a opção Arena (60 min) e explica os pontos", arenaHome.includes("Arena (60 min)") && arenaHome.includes("pontos em dobro") && arenaHome.includes("7 torneios automáticos + 1 arena"));
 
   // Pontinhos de destino: /api/legal diz quais destinos são capturas.
   const capQ1 = await post("/api/queue", { timeControl: "5+0" }, t1);
@@ -410,6 +603,8 @@ try {
   check("análise: tela de revisão com tabuleiro, lista de lances, avaliação e precisão", home.includes('renderReview') && home.includes('evalbar') && home.includes('de precisão') && home.includes('cls-blunder') && home.includes('review.ply'));
   check("migração: buscar dados mostra as partidas para rever no tabuleiro (sem despejo de JSON/PGN)", home.includes('Rever partida') && home.includes('Partidas recentes') && !home.includes('JSON.stringify(r,null,2)'));
   check("dica: o cliente mostra origem e destino ('mova Torre de e1 para e5')", home.includes('Dica: mova ${r.pieceLabel} de ${r.from} para ${r.to}.'));
+  check("online: aba Jogar mostra quantos jogadores estão online, bem visível no topo", home.includes('class="online"') && home.includes('jogadores online') && home.includes('lobby.onlineCount') && home.includes("type:'presence'"));
+  check("lichess: Treino mostra a origem do problema (via Lichess) na lista e no problema aberto", home.includes('via ${esc(p.source)}') && home.includes('via ${esc(puzzle.source)}'));
   check("seleção: atualização só redesenha com lance novo e nunca apaga a seleção do jogador", home.includes("gameSig") && home.includes("validateSelection") && home.includes("lastGameSig"));
   check("lobby: não recria a tela enquanto o jogador digita ou escolhe num campo", home.includes("interacting") && home.includes("activeElement"));
   check("sem relógio: opção 'Sem relógio' na página inicial", home.includes("Sem relógio"));

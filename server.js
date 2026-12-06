@@ -360,6 +360,51 @@ const PUZZLES = [
   { id: "mate-dama-rei", title: "Dama e rei contra rei", theme: "Final", difficulty: "dificil", fen: "7k/8/5K2/8/8/8/8/3Q4 w - - 0 1", goal: "Mate em 2", solution: ["Qg1", "Kh7", "Qg7#"] },
 ];
 const DAILY_PUZZLE_COUNT = 5;
+// Problema do dia do Lichess (só a API oficial e pública, sem login):
+// GET https://lichess.org/api/puzzle/daily. O servidor busca uma vez por
+// dia, guarda em cache para o dia (data de America/Sao_Paulo) e, se o
+// Lichess estiver fora do ar, volta aos problemas diários locais. A
+// resposta traz o FEN da posição e a solução em UCI (ex. "a5e5"); aqui
+// vira o formato dos problemas do site (FEN + solução em SAN, lance a
+// lance), sem PGN bruto e sem copiar marca ou logótipo do Lichess — só
+// o texto de origem ("Lichess").
+const LICHESS_THEMES_PT = { fork: "Garfo", pin: "Cravada", skewer: "Espeto", discoveredAttack: "Ataque descoberto", hangingPiece: "Peça pendurada", deflection: "Desvio", attraction: "Atração", sacrifice: "Sacrifício", endgame: "Final", opening: "Abertura", mate: "Xeque-mate", mateIn1: "Xeque-mate", mateIn2: "Xeque-mate", mateIn3: "Xeque-mate", mateIn4: "Xeque-mate", mateIn5: "Xeque-mate", backRankMate: "Xeque-mate", smotheredMate: "Xeque-mate", doubleCheck: "Xeque duplo", enPassant: "En passant", promotion: "Promoção", trappedPiece: "Peça presa", defensiveMove: "Defesa", clearance: "Limpeza", interference: "Interferência", xRayAttack: "Raio X", intermezzo: "Intermezzo", advancedPawn: "Peão avançado", exposedKing: "Rei exposto", capturingDefender: "Captura do defensor", doubleBishopMate: "Xeque-mate", dovetailMate: "Xeque-mate", quietMove: "Lance silencioso", zugzwang: "Zugzwang" };
+export function lichessDailyToPuzzle(data, dateKey) {
+  const sol = data?.puzzle?.solution;
+  if (!Array.isArray(sol) || !sol.length) return null;
+  let fen = data?.puzzle?.fen || "";
+  if (!fen && data?.game?.pgn) {
+    const parsed = parsePgnGame(data.game.pgn);
+    // O PGN do problema do dia termina na posição do problema.
+    fen = parsed?.fens?.[parsed.fens.length - 1] || "";
+  }
+  if (!fen) return null;
+  const chess = new Chess(fen);
+  const solution = [];
+  try {
+    for (const uci of sol) {
+      const mv = chess.move({ from: String(uci).slice(0, 2), to: String(uci).slice(2, 4), promotion: String(uci)[4] || "q" });
+      solution.push(mv.san);
+    }
+  } catch { return null; }
+  const rating = Number(data.puzzle.rating || 1500);
+  const theme = (data.puzzle.themes || []).map((t) => LICHESS_THEMES_PT[t]).find(Boolean) || "Tática";
+  return { id: `lichess-daily-${dateKey}`, title: "Problema do dia — Lichess", theme, difficulty: rating < 1400 ? "facil" : rating < 1800 ? "medio" : "dificil", fen, goal: "Resolva o problema do dia", solution, source: "Lichess", rating };
+}
+let lichessDailyCache = { dateKey: "", puzzle: null, fetchedAt: 0 };
+export async function getLichessDailyPuzzle(dateKey, fetcher = fetchJson) {
+  const now = Date.now();
+  if (lichessDailyCache.dateKey === dateKey && lichessDailyCache.puzzle) return lichessDailyCache.puzzle;
+  // Se a última tentativa falhou há menos de 10 minutos, não martela o Lichess.
+  if (lichessDailyCache.dateKey === dateKey && !lichessDailyCache.puzzle && now - lichessDailyCache.fetchedAt < 10 * 60_000) return null;
+  let puzzle = null;
+  try {
+    const data = await fetcher("https://lichess.org/api/puzzle/daily", 8000);
+    puzzle = lichessDailyToPuzzle(data, dateKey);
+  } catch { puzzle = null; }
+  lichessDailyCache = { dateKey, puzzle, fetchedAt: now };
+  return puzzle;
+}
 const todayKey = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
 function dailyPuzzleIds(dateKey) {
   let h = 2166136261;
@@ -368,18 +413,19 @@ function dailyPuzzleIds(dateKey) {
   for (let i = 0; i < DAILY_PUZZLE_COUNT; i++) ids.push(PUZZLES[(start + i) % PUZZLES.length].id);
   return ids;
 }
-const puzzleById = (id) => PUZZLES.find((p) => p.id === id) || null;
+const puzzleById = (id) => PUZZLES.find((p) => p.id === id) || (lichessDailyCache.puzzle?.id === id && lichessDailyCache.dateKey === todayKey() ? lichessDailyCache.puzzle : null);
 function puzzleInfo(p, solvedIds, todayIds) {
-  return { id: p.id, title: p.title, theme: p.theme, difficulty: p.difficulty, fen: p.fen, goal: p.goal, playerMoves: Math.ceil(p.solution.length / 2), solved: solvedIds.has(p.id), solvedToday: todayIds.has(p.id) };
+  return { id: p.id, title: p.title, theme: p.theme, difficulty: p.difficulty, fen: p.fen, goal: p.goal, source: p.source || null, playerMoves: Math.ceil(p.solution.length / 2), solved: solvedIds.has(p.id), solvedToday: todayIds.has(p.id) };
 }
-function trainingState(me) {
+function trainingState(me, lichessPuzzle = null) {
   const dateKey = todayKey(), dailyIds = dailyPuzzleIds(dateKey), dailySet = new Set(dailyIds);
   const solvedIds = new Set(), solvedTodayIds = new Set();
   if (me) for (const r of db.puzzleSolves.filter((x) => x.playerId === me.id)) {
     solvedIds.add(r.puzzleId);
-    if (r.solvedDate === dateKey && dailySet.has(r.puzzleId)) solvedTodayIds.add(r.puzzleId);
+    if (r.solvedDate === dateKey && (dailySet.has(r.puzzleId) || (lichessPuzzle && r.puzzleId === lichessPuzzle.id))) solvedTodayIds.add(r.puzzleId);
   }
-  const daily = dailyIds.map(puzzleById).filter(Boolean).map((p) => puzzleInfo(p, solvedIds, solvedTodayIds));
+  const localDaily = dailyIds.map(puzzleById).filter(Boolean).map((p) => puzzleInfo(p, solvedIds, solvedTodayIds));
+  const daily = lichessPuzzle ? [puzzleInfo(lichessPuzzle, solvedIds, solvedTodayIds), ...localDaily] : localDaily;
   const personal = me ? db.personalPuzzles.filter((p) => p.playerId === me.id) : [];
   return { dateKey, daily, catalog: PUZZLES.map((p) => puzzleInfo(p, solvedIds, solvedTodayIds)), solvedTodayCount: daily.filter((p) => p.solvedToday).length, totalSolved: solvedIds.size, personal };
 }
@@ -453,6 +499,24 @@ function startTournamentRound(t, state = db) {
 function updateTournamentAfterGame(game) {
   const t = db.tournaments.find((x) => x.id === game.tournamentId);
   if (!t) return;
+  if (t.format === "arena") {
+    // Arena: vitória 2 pontos (4 com sequência de 2+ vitórias), empate 1,
+    // derrota 0. O Elo normal já foi aplicado por partida (applyResult);
+    // os pontos são só da arena.
+    const stats = (t.arenaStats = t.arenaStats || {});
+    const sw = (stats[game.whiteId] = stats[game.whiteId] || { wins: 0, streak: 0 });
+    const sb = (stats[game.blackId] = stats[game.blackId] || { wins: 0, streak: 0 });
+    const r = arenaResultPoints(game.result, sw.streak, sb.streak);
+    t.standings[game.whiteId] = (t.standings[game.whiteId] ?? 0) + r.whitePoints;
+    t.standings[game.blackId] = (t.standings[game.blackId] ?? 0) + r.blackPoints;
+    sw.wins += r.whiteWins; sw.streak = r.whiteStreak;
+    sb.wins += r.blackWins; sb.streak = r.blackStreak;
+    // Fim da arena? Senão, emparelha logo os jogadores livres.
+    if (t.endsAt && Date.now() >= t.endsAt) finishArena(t);
+    else pairArenaGames(t);
+    save();
+    return;
+  }
   const w = t.standings[game.whiteId] ?? 0, b = t.standings[game.blackId] ?? 0;
   if (game.result === "1/2-1/2") {
     // Mata-mata: empate elimina quem jogou de brancas (pretas avançam).
@@ -481,10 +545,85 @@ function updateTournamentAfterGame(game) {
   save();
 }
 
+// ---------- Arena (estilo Lichess) ----------
+// Duração fixa de 60 minutos: entra-se a qualquer momento enquanto dura,
+// joga-se várias partidas seguidas e somam-se pontos — vitória 2, empate
+// 1, derrota 0, com pontos a dobrar (4) a partir de 2 vitórias seguidas.
+// O Elo normal continua a valer por partida; os pontos são só da arena.
+// Classificação por pontos, desempate por número de vitórias.
+export const ARENA_DURATION_MS = 60 * 60_000;
+export function arenaResultPoints(result, whiteStreak = 0, blackStreak = 0) {
+  if (result === "1/2-1/2") return { whitePoints: 1, blackPoints: 1, whiteStreak: 0, blackStreak: 0, whiteWins: 0, blackWins: 0 };
+  if (result === "1-0") { const s = whiteStreak + 1; return { whitePoints: s >= 2 ? 4 : 2, blackPoints: 0, whiteStreak: s, blackStreak: 0, whiteWins: 1, blackWins: 0 }; }
+  if (result === "0-1") { const s = blackStreak + 1; return { whitePoints: 0, blackPoints: s >= 2 ? 4 : 2, whiteStreak: 0, blackStreak: s, whiteWins: 0, blackWins: 1 }; }
+  return { whitePoints: 0, blackPoints: 0, whiteStreak, blackStreak, whiteWins: 0, blackWins: 0 };
+}
+export function arenaStandings(t) {
+  return [...t.players].map((id) => ({ id, points: t.standings[id] || 0, wins: t.arenaStats?.[id]?.wins || 0, streak: t.arenaStats?.[id]?.streak || 0 }))
+    .sort((a, b) => b.points - a.points || b.wins - a.wins);
+}
+function finishArena(t) {
+  t.status = "encerrado";
+  t.championId = arenaStandings(t)[0]?.id ?? null;
+}
+// Emparelha os jogadores livres da arena (sem partida ativa, sem pausa):
+// ordena por pontos e prefere adversários que ainda não se enfrentaram;
+// se só houver o mesmo adversário, repete o confronto. Devolve quantas
+// partidas criou. Não grava por si: quem chama grava.
+export function pairArenaGames(t, state = db, nowMs = Date.now()) {
+  if (t.format !== "arena" || t.status !== "em-andamento") return 0;
+  if (t.endsAt && nowMs >= t.endsAt) return 0;
+  const busy = new Set();
+  for (const g of state.games) if (g.status === "active") { busy.add(g.whiteId); busy.add(g.blackId); }
+  const free = t.players.filter((id) => !(t.paused || {})[id] && !busy.has(id));
+  free.sort((a, b) => (t.standings[b] || 0) - (t.standings[a] || 0) || ((t.arenaStats?.[b]?.wins || 0) - (t.arenaStats?.[a]?.wins || 0)));
+  let created = 0;
+  const used = new Set();
+  for (let i = 0; i < free.length; i++) {
+    if (used.has(free[i])) continue;
+    const opp = free.slice(i + 1).find((id) => !used.has(id) && !((t.history || {})[free[i]] || []).includes(id))
+      || free.slice(i + 1).find((id) => !used.has(id));
+    if (!opp) continue;
+    const whiteFirst = Math.random() < 0.5;
+    const w = whiteFirst ? free[i] : opp, b = whiteFirst ? opp : free[i];
+    const g = newGame(w, b, t.timeControl, { tournamentId: t.id, round: null, variant: t.variant }, state);
+    state.games.push(g);
+    t.history = t.history || {};
+    (t.history[w] = t.history[w] || []).push(b);
+    (t.history[b] = t.history[b] || []).push(w);
+    used.add(free[i]); used.add(opp);
+    created++;
+  }
+  // Partidas a decorrer, para o cliente mostrar com botão Ver.
+  t.pairings = state.games.filter((g) => g.status === "active" && g.tournamentId === t.id)
+    .map((g) => ({ whiteId: g.whiteId, blackId: g.blackId, gameId: g.id }));
+  return created;
+}
+// Começa uma arena (manual ou automática): 60 minutos a partir de agora
+// (ou da hora marcada), e emparelha logo quem está livre.
+function startArena(t, state = db, nowMs = Date.now()) {
+  t.status = "em-andamento";
+  t.startsAt = t.startsAt || nowMs;
+  t.endsAt = (t.startsAt || nowMs) + ARENA_DURATION_MS;
+  pairArenaGames(t, state, nowMs);
+}
+// Termina as arenas cuja hora passou e emparelha os livres das que
+// continuam. Devolve true se alguma coisa mudou (quem chama grava).
+export function settleArenas(state = db, nowMs = Date.now()) {
+  let changed = false;
+  for (const t of state.tournaments) {
+    if (t.format !== "arena") continue;
+    if (t.status === "em-andamento" && t.endsAt && nowMs >= t.endsAt) { finishArena(t); changed = true; }
+    else if (t.status === "em-andamento") { if (pairArenaGames(t, state, nowMs) > 0) changed = true; }
+  }
+  return changed;
+}
+
 // ---------- Torneios automáticos de hora em hora ----------
 // A cada hora cheia o servidor cria 7 torneios (Suíço, 8 vagas): Bullet
 // 1+0, Blitz 3+0 (o ritmo que mais jogam), Blitz 3+2, Blitz 5+0,
-// Rápidas 10+5, Chess960 Blitz 3+2 e Australiana Blitz 5+0. As
+// Rápidas 10+5, Chess960 Blitz 3+2 e Australiana Blitz 5+0 — e mais 1
+// arena automática por hora (Blitz 3+0, 60 min, 16 vagas). As
 // inscrições ficam abertas desde a criação até a hora de início: o lote
 // da hora H é criado na hora cheia anterior (H-1) e começa em H com quem
 // se inscreveu (mínimo 4 jogadores); com menos de 4, é cancelado. Se
@@ -505,6 +644,8 @@ export const HOURLY_TOURNAMENTS = [
   { key: "chess960-3+2", name: "Chess960 Blitz 3+2", timeControl: "3+2", variant: "chess960" },
   { key: "australiana-5+0", name: "Australiana Blitz 5+0", timeControl: "5+0", variant: "australiana" },
 ];
+// A arena automática de cada hora: Blitz 3+0, 60 min, 16 vagas.
+const ARENA_HOURLY = { key: "arena-3+0", name: "Arena Blitz 3+0", timeControl: "3+0", variant: "padrao" };
 export function hourStartMs(ts) { return Math.floor(ts / 3600000) * 3600000; }
 export function nextHourMs(ts) { return hourStartMs(ts) + 3600000; }
 // Hora de início em Brasília, só para o nome do torneio (a contagem
@@ -512,8 +653,8 @@ export function nextHourMs(ts) { return hourStartMs(ts) + 3600000; }
 function hourLabelBrasilia(ts) {
   return new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", hour12: false }).format(new Date(ts));
 }
-// Cria os 7 torneios que começam em `startsAt` (uma hora cheia). Não
-// grava por si: quem chama grava. Devolve quantos foram criados.
+// Cria os 7 torneios + 1 arena que começam em `startsAt` (uma hora cheia).
+// Não grava por si: quem chama grava. Devolve quantos foram criados.
 export function createHourlyTournaments(state, startsAt) {
   const hourKey = new Date(startsAt).toISOString().slice(0, 13); // "2026-12-06T18"
   const hourLabel = hourLabelBrasilia(startsAt);
@@ -524,15 +665,26 @@ export function createHourlyTournaments(state, startsAt) {
     state.tournaments.push({ id: state.nextTournamentId++, name: `${spec.name} · ${hourLabel}h`, format: "suico", variant: spec.variant, timeControl: spec.timeControl, spots: 8, players: [], creatorId: null, status: "inscricoes", standings: {}, history: {}, currentRound: 0, pairings: [], championId: null, createdAt: Date.now(), startsAt, auto: true, autoKey });
     created++;
   }
+  const arenaKey = `${hourKey}-${ARENA_HOURLY.key}`;
+  if (!state.tournaments.some((t) => t.autoKey === arenaKey)) {
+    state.tournaments.push({ id: state.nextTournamentId++, name: `${ARENA_HOURLY.name} · ${hourLabel}h`, format: "arena", variant: ARENA_HOURLY.variant, timeControl: ARENA_HOURLY.timeControl, spots: 16, players: [], creatorId: null, status: "inscricoes", standings: {}, history: {}, currentRound: 0, pairings: [], championId: null, createdAt: Date.now(), startsAt, endsAt: startsAt + ARENA_DURATION_MS, durationMs: ARENA_DURATION_MS, paused: {}, arenaStats: {}, auto: true, autoKey: arenaKey });
+    created++;
+  }
   return created;
 }
-// Na hora de início: começa quem tem 4 ou mais inscritos; com menos de
-// 4, cancela o torneio daquela hora. Torneios manuais (sem `auto`) não
-// são tocados. Não grava por si: quem chama grava.
+// Na hora de início: começa quem tem 4 ou mais inscritos (a arena
+// precisa só de 2, porque joga-se logo a dois); com menos, cancela o
+// torneio daquela hora. Torneios manuais (sem `auto`) não são tocados.
+// Não grava por si: quem chama grava.
 export function settleHourlyTournaments(state, nowMs) {
   let started = 0, cancelled = 0;
   for (const t of state.tournaments) {
     if (!t.auto || t.status !== "inscricoes" || !t.startsAt || t.startsAt > nowMs) continue;
+    if (t.format === "arena") {
+      if (t.players.length >= 2) { startArena(t, state, nowMs); started++; }
+      else { t.status = "cancelado"; cancelled++; }
+      continue;
+    }
     if (t.players.length >= 4) { startTournamentRound(t, state); started++; }
     else { t.status = "cancelado"; cancelled++; }
   }
@@ -544,8 +696,9 @@ export function settleHourlyTournaments(state, nowMs) {
 export function ensureHourlyTournaments(state = db) {
   const now = Date.now();
   const { started, cancelled } = settleHourlyTournaments(state, now);
+  const arenaChanged = settleArenas(state, now);
   const created = createHourlyTournaments(state, nextHourMs(now));
-  return started + cancelled + created > 0;
+  return started + cancelled + created > 0 || arenaChanged;
 }
 function scheduleHourlyTournaments() {
   const tick = () => { if (ensureHourlyTournaments()) save(); };
@@ -786,8 +939,36 @@ async function fetchJson(url, timeoutMs = 8000) {
   try { const r = await fetch(url, { signal: ctrl.signal, headers: { "User-Agent": "Xeque-Global/1.0 (contato: xeque-global)" } }); if (!r.ok) throw new Error("HTTP " + r.status); return await r.json(); }
   finally { clearTimeout(t); }
 }
+// ---------- quem está online ----------
+// Presença em memória (nunca gravada no banco nem no data.json): cada
+// chamada à API com token ou guestId marca a atividade do jogador ou do
+// visitante. Cada jogador logado conta uma só vez, mesmo com várias abas
+// ou várias ligações WebSocket; o visitante (sem conta) conta à parte,
+// como visitante. Sem atividade nos últimos 2 minutos, sai da conta.
+export const ONLINE_WINDOW_MS = 2 * 60_000;
+const presence = new Map(); // "p:<playerId>" | "g:<guestId>" -> lastSeenMs
+export function touchPresence(playerId, guestId, now = Date.now()) {
+  if (playerId != null) presence.set(`p:${playerId}`, now);
+  else if (guestId && String(guestId).length >= 8) presence.set(`g:${guestId}`, now);
+}
+export function onlineCounts(now = Date.now()) {
+  let players = 0, guests = 0;
+  for (const [k, seen] of presence) {
+    if (now - seen > ONLINE_WINDOW_MS) { presence.delete(k); continue; }
+    if (k.startsWith("p:")) players++;
+    else guests++;
+  }
+  return { players, guests };
+}
+function touchPresenceFrom({ q = {}, body = {}, headers = {} }) {
+  const me = authPlayer({ q, body, headers });
+  if (me) { touchPresence(me.id, null); return; }
+  const gid = String(body.guestId || q.guestId || "");
+  if (gid.length >= 8) touchPresence(null, gid);
+}
+
 const routes = {
-  "GET /api/health": () => ({ ok: true, app: "Xeque Global", players: db.players.length, games: db.games.length, queue: db.queue.length, tournaments: db.tournaments.length, storage: storageMode() }),
+  "GET /api/health": () => { const online = onlineCounts(); return { ok: true, app: "Xeque Global", players: db.players.length, games: db.games.length, queue: db.queue.length, tournaments: db.tournaments.length, storage: storageMode(), online: online.players, onlineGuests: online.guests }; },
   "GET /api/donations": () => ({ pixKey: DONATION_PIX_KEY, amounts: DONATION_AMOUNTS, note: "Doação voluntária — não dá nenhuma vantagem no jogo. Ajuda a melhorar o Xeque Global." }),
   "GET /api/me": ({ q, body, headers }) => {
     const me = authPlayer({ q, body, headers });
@@ -905,6 +1086,7 @@ const routes = {
   "GET /api/lobby": ({ q, headers }) => {
     const me = authPlayer({ q, headers });
     const now = Date.now();
+    const online = onlineCounts(now);
     db.queue = db.queue.filter((e) => now - e.createdAt < 10 * 60_000);
     let myStatus = "none", myGameId = null, myTimeControl = null;
     if (me) {
@@ -919,6 +1101,7 @@ const routes = {
     const leaders = [...db.players].sort((a, b) => b.rating - a.rating || a.id - b.id).slice(0, 20);
     return {
       myStatus, myGameId, myTimeControl, waitingCount: db.queue.length,
+      onlineCount: online.players, onlineGuests: online.guests,
       challenges: me ? challengesFor(me) : { incoming: [], outgoing: [] },
       timeControls: Object.entries(TIME_CONTROLS).map(([k, v]) => ({ key: k, label: v.label })),
       liveGames: live.map((g) => ({ id: g.id, whiteName: nameOf(g.whiteId), blackName: nameOf(g.blackId), timeControl: g.timeControl, variant: g.variant, moveCount: parseMoves(g.moves).length })),
@@ -1195,27 +1378,33 @@ const routes = {
     return { game: toGameState(game, me) };
   },
   // --- Torneios ---
-  "GET /api/tournaments": () => {
+  "GET /api/tournaments": ({ headers }) => {
     // Acerto preguiçoso: o plano free do Render dorme o processo e o
     // temporizador não dispara enquanto dorme — por isso, a cada leitura
     // da aba, resolve-se o lote cuja hora passou e garante-se o da
-    // próxima hora cheia (nunca duplica, pela chave autoKey).
+    // próxima hora cheia (nunca duplica, pela chave autoKey); as arenas
+    // também são acertadas aqui (terminam na hora e emparelham livres).
     if (ensureHourlyTournaments()) save();
+    if (settleArenas()) save();
+    const me = authPlayer({ headers });
     return {
     tournaments: db.tournaments.map((t) => ({
       ...t,
       playerNames: t.players.map((id) => playerById(id)?.name ?? "?"),
       championName: t.championId ? playerById(t.championId)?.name : null,
-      standings: t.players.map((id) => ({ name: playerById(id)?.name ?? "?", points: t.standings[id] || 0 })).sort((a, b) => b.points - a.points),
+      standings: t.players.map((id) => ({ name: playerById(id)?.name ?? "?", points: t.standings[id] || 0, wins: t.arenaStats?.[id]?.wins || 0, streak: t.arenaStats?.[id]?.streak || 0 })).sort((a, b) => b.points - a.points || b.wins - a.wins),
+      pairings: (t.pairings || []).map((p) => ({ ...p, whiteName: playerById(p.whiteId)?.name ?? "?", blackName: playerById(p.blackId)?.name ?? "?" })),
+      iAmIn: me ? t.players.includes(me.id) : false,
+      myPaused: me ? !!(t.paused && t.paused[me.id]) : false,
     })).sort((a, b) => b.id - a.id),
   }; },
   "POST /api/tournaments": async ({ body, headers }) => {
     const me = requireAuth({ body, headers });
     const spots = Math.min(16, Math.max(4, Number(body.spots || 8)));
-    if (!["suico", "mata-mata", "round-robin"].includes(body.format)) err("Formato inválido.");
+    if (!["suico", "mata-mata", "round-robin", "arena"].includes(body.format)) err("Formato inválido.");
     if (!TIME_CONTROLS[body.timeControl]) err("Ritmo inválido.");
     if (!["padrao", "chess960", "australiana"].includes(body.variant || "padrao")) err("Variante inválida.");
-    const t = { id: db.nextTournamentId++, name: String(body.name || "Torneio Xeque Global").slice(0, 60), format: body.format, variant: body.variant || "padrao", timeControl: body.timeControl, spots, players: [me.id], creatorId: me.id, status: "inscricoes", standings: { [me.id]: 0 }, history: {}, currentRound: 0, pairings: [], championId: null, createdAt: Date.now() };
+    const t = { id: db.nextTournamentId++, name: String(body.name || "Torneio Xeque Global").slice(0, 60), format: body.format, variant: body.variant || "padrao", timeControl: body.timeControl, spots, players: [me.id], creatorId: me.id, status: "inscricoes", standings: { [me.id]: 0 }, history: {}, currentRound: 0, pairings: [], championId: null, createdAt: Date.now(), startsAt: null, endsAt: null, durationMs: body.format === "arena" ? ARENA_DURATION_MS : null, paused: {}, arenaStats: {} };
     db.tournaments.push(t); save();
     return { tournament: t };
   },
@@ -1223,10 +1412,15 @@ const routes = {
     const me = requireAuth({ body, headers });
     const t = db.tournaments.find((x) => x.id === Number(body.tournamentId));
     if (!t) err("Torneio não encontrado.", 404);
-    if (t.status !== "inscricoes") err("Inscrições encerradas.");
+    // Na arena entra-se a qualquer momento enquanto dura.
+    if (t.status !== "inscricoes" && !(t.format === "arena" && t.status === "em-andamento" && (!t.endsAt || Date.now() < t.endsAt))) err("Inscrições encerradas.");
+    if (t.format === "arena" && t.players.length >= t.spots && !t.players.includes(me.id)) err("Arena cheia.");
     if (!t.players.includes(me.id)) t.players.push(me.id);
     t.standings[me.id] = t.standings[me.id] ?? 0;
-    if (t.players.length >= t.spots) startTournamentRound(t);
+    if (t.format === "arena") {
+      if (t.status === "em-andamento") pairArenaGames(t);
+      else if (t.players.length >= t.spots) startArena(t);
+    } else if (t.players.length >= t.spots) startTournamentRound(t);
     save();
     return { tournament: t };
   },
@@ -1235,8 +1429,44 @@ const routes = {
     const t = db.tournaments.find((x) => x.id === Number(body.tournamentId));
     if (!t) err("Torneio não encontrado.", 404);
     if (t.creatorId !== me.id) err("Só o criador pode começar o torneio.");
-    if (t.players.length < 4) err("São necessários ao menos 4 jogadores.");
-    startTournamentRound(t);
+    if (t.format === "arena") {
+      if (t.status !== "inscricoes") err("A arena já começou.");
+      if (t.players.length < 2) err("São necessários ao menos 2 jogadores.");
+      startArena(t);
+    } else {
+      if (t.players.length < 4) err("São necessários ao menos 4 jogadores.");
+      startTournamentRound(t);
+    }
+    save();
+    return { tournament: t };
+  },
+  // Arena: pausar (não é emparelhado, mas guarda os pontos) e voltar a
+  // jogar; sair tira o jogador da arena e apaga os pontos dele.
+  "POST /api/tournaments/pause": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const t = db.tournaments.find((x) => x.id === Number(body.tournamentId));
+    if (!t) err("Torneio não encontrado.", 404);
+    if (t.format !== "arena") err("Só há pausa na arena.");
+    if (!t.players.includes(me.id)) err("Você não está nesta arena.");
+    if (t.status !== "em-andamento") err("A arena não está a decorrer.");
+    t.paused = t.paused || {};
+    if (body.paused === false) { delete t.paused[me.id]; pairArenaGames(t); }
+    else t.paused[me.id] = true;
+    save();
+    return { tournament: t };
+  },
+  "POST /api/tournaments/leave": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const t = db.tournaments.find((x) => x.id === Number(body.tournamentId));
+    if (!t) err("Torneio não encontrado.", 404);
+    if (t.format !== "arena") err("Só se sai da arena.");
+    if (!t.players.includes(me.id)) err("Você não está nesta arena.");
+    const inGame = db.games.some((g) => g.status === "active" && g.tournamentId === t.id && (g.whiteId === me.id || g.blackId === me.id));
+    if (inGame) err("Termine a partida primeiro para sair da arena.");
+    t.players = t.players.filter((id) => id !== me.id);
+    delete t.standings[me.id];
+    if (t.arenaStats) delete t.arenaStats[me.id];
+    if (t.paused) delete t.paused[me.id];
     save();
     return { tournament: t };
   },
@@ -1314,7 +1544,7 @@ const routes = {
     return { ok: true, personalPuzzles: personal.length };
   },
   "GET /api/learn": () => ({ pieces: LEARN_PIECES, openings: OPENINGS, rules: ["Roque: rei e torre trocam de lugar quando nenhum dos dois se moveu e não há peça no meio.", "En passant: o peão captura o peão adversário que avançou 2 casas, como se ele tivesse andado só 1.", "Promoção: o peão que chega na última fileira vira dama, torre, bispo ou cavalo.", "Xeque: o rei está sob ataque e precisa sair, bloquear ou capturar.", "Xeque-mate: o rei está em xeque e não tem saída — fim da partida.", "Empate: afogamento, repetição, 50 lances ou material insuficiente."] }),
-  "GET /api/training": ({ q, headers }) => trainingState(authPlayer({ q, headers })),
+  "GET /api/training": async ({ q, headers }) => trainingState(authPlayer({ q, headers }), await getLichessDailyPuzzle(todayKey())),
   "GET /api/puzzle-hint": ({ q }) => {
     const puzzle = puzzleById(q.puzzleId);
     if (!puzzle) err("Problema não encontrado.", 404);
@@ -1376,6 +1606,9 @@ const server = http.createServer(async (req, res) => {
     if (routes[key]) {
       const q = Object.fromEntries(url.searchParams);
       const body = req.method === "POST" ? await readJson(req) : {};
+      // Presença: qualquer chamada à API marca a atividade (menos o
+      // logout, que é o jogador a sair). Sem token nem guestId, nada muda.
+      if (key !== "POST /api/logout") touchPresenceFrom({ q, body, headers: req.headers });
       return send(res, 200, await routes[key]({ q, body, headers: req.headers }));
     }
     let file = url.pathname === "/" ? "/index.html" : url.pathname;
@@ -1403,6 +1636,10 @@ wss.on("connection", (ws) => {
   ws.on("message", (raw) => {
     try {
       const msg = JSON.parse(String(raw));
+      if (msg.type === "presence" && msg.token) {
+        const p = playerByToken(msg.token);
+        if (p) touchPresence(p.id, null);
+      }
       if (msg.type === "watch" && msg.gameId) {
         if (!gameClients.has(msg.gameId)) gameClients.set(msg.gameId, new Set());
         gameClients.get(msg.gameId).add(ws);
