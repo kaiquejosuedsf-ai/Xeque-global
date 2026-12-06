@@ -12,14 +12,15 @@
 <link rel="icon" href="/icons/icon-192.png">
 <title>Xeque Global — Xadrez online</title>
 <style>
-  body{font-family:system-ui,sans-serif;background:#161512;color:#ededed;margin:0;padding:14px;max-width:720px}
+  body{font-family:system-ui,sans-serif;background:#161512;color:#ededed;margin:0 auto;padding:14px;max-width:720px}
   h1{font-size:22px;margin:4px 0 10px} h2{font-size:17px;margin:16px 0 8px} h3{font-size:15px;margin:12px 0 6px}
   button{background:#7fa650;color:#fff;border:0;border-radius:6px;padding:9px 14px;font-size:15px;cursor:pointer;margin:3px}
   button:disabled{opacity:.45;cursor:default} button.sec{background:#3d3a37}
   input,select{background:#262421;color:#ededed;border:1px solid #555;border-radius:6px;padding:9px;font-size:15px;margin:3px}
   .card{background:#262421;border-radius:10px;padding:14px;margin:10px 0}
-  .board{display:grid;grid-template-columns:repeat(8,1fr);width:min(92vw,480px);aspect-ratio:1;border:2px solid #444;margin:10px 0}
-  .sq{display:flex;align-items:center;justify-content:center;font-size:clamp(24px,7vw,42px);cursor:pointer;user-select:none}
+  .board{display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);width:min(100%,420px);aspect-ratio:1/1;border:2px solid #444;margin:10px 0}
+  @media (min-width:768px){.board{width:560px}}
+  .sq{display:flex;align-items:center;justify-content:center;font-size:clamp(24px,7vw,42px);line-height:1;cursor:pointer;user-select:none;min-width:0;min-height:0}
   .light{background:#f0d9b5}.dark{background:#b58863}
   .sq.sel{outline:3px solid #7fa650;outline-offset:-3px}
   .sq.legal{box-shadow:inset 0 0 0 3px rgba(127,166,80,.9)}
@@ -51,6 +52,7 @@ let token=localStorage.getItem('xg-token')||'';
 let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], fetchedAt=0;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
 let learn=null, tournaments=[], liveData=null, authMode='login', authMsg='';
+let challengeName='', challengeMsg='';
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const headers=()=>({'Content-Type':'application/json', ...(token?{Authorization:'Bearer '+token}:{})});
@@ -85,6 +87,12 @@ function render(){
   // Jogar
   h+=`<div class="card"><b>${esc(profile.name)}</b> <span class="badge">${esc(profile.title?.label||'')}</span> ${profile.title?.founder?'· Fundador':''} · Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D</div>`;
   h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao">Padrão</option><option value="chess960">Chess960</option><option value="australiana">Australiana</option></select></label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${lobby.myTimeControl}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
+  // Desafio direto: convidar um jogador pelo nome de usuário.
+  const ch=lobby?.challenges||{incoming:[],outgoing:[]};
+  h+=`<div class="card"><h2>⚔️ Desafio direto</h2><p class="muted">Desafie um amigo pelo nome de usuário — quem desafia joga de brancas. O desafio vale 5 minutos.</p><div class="row"><input id="chName" placeholder="Nome de usuário do amigo" maxlength="24" value="${esc(challengeName)}"><label>Ritmo <select id="chTc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><label>Variante <select id="chVar"><option value="padrao">Padrão</option><option value="chess960">Chess960</option><option value="australiana">Australiana</option></select></label><button id="chBtn">Desafiar</button></div><span id="chMsg">${challengeMsg?esc(challengeMsg):''}</span>`;
+  if(ch.incoming.length)h+=`<h3>Desafios recebidos</h3>${ch.incoming.map(c=>`<div class="row"><span><b>${esc(c.fromName)}</b> (${c.fromRating}) quer jogar com você · ${esc(c.timeControl)} · ${esc(c.variant)}</span><button data-ch-accept="${c.id}">Aceitar</button><button class="sec" data-ch-decline="${c.id}">Recusar</button></div>`).join('')}`;
+  if(ch.outgoing.length)h+=`<h3>Desafios enviados</h3>${ch.outgoing.map(c=>`<div class="row"><span>Aguardando <b>${esc(c.toName)}</b> (${c.toRating}) · ${esc(c.timeControl)} · ${esc(c.variant)}</span><button class="sec" data-ch-cancel="${c.id}">Cancelar</button></div>`).join('')}`;
+  h+=`</div>`;
   if(lobby){
     if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${g.timeControl} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
     if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.timeControl}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
@@ -93,6 +101,12 @@ function render(){
   app.innerHTML=h; bindTabs(); bindEyes();
   const qb=$('#queueBtn'); if(qb) qb.onclick=async()=>{try{const r=await post('/api/queue',{timeControl:$('#tcSel').value,variant:$('#varSel').value});if(r.status==='matched')openGame(r.gameId);else refreshLobby();}catch(e){$('#msg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   const lq=$('#leaveQ'); if(lq) lq.onclick=async()=>{await post('/api/leave-queue',{});refreshLobby();};
+  // Desafio direto
+  const chName=$('#chName'); if(chName) chName.oninput=(e)=>{challengeName=e.target.value;};
+  const chBtn=$('#chBtn'); if(chBtn) chBtn.onclick=async()=>{challengeMsg='';try{const r=await post('/api/challenge',{username:$('#chName').value,timeControl:$('#chTc').value,variant:$('#chVar').value});challengeMsg=`Desafio enviado para ${r.challenge.toName}!`;challengeName='';refreshLobby();}catch(e){challengeMsg=e.message;render();}};
+  document.querySelectorAll('[data-ch-accept]').forEach(b=>b.onclick=async()=>{try{const r=await post('/api/challenge/respond',{challengeId:+b.dataset.chAccept,accept:true});if(r.gameId)openGame(r.gameId);else refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
+  document.querySelectorAll('[data-ch-decline]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/respond',{challengeId:+b.dataset.chDecline,accept:false});challengeMsg='Desafio recusado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
+  document.querySelectorAll('[data-ch-cancel]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/cancel',{challengeId:+b.dataset.chCancel});challengeMsg='Desafio cancelado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
 }
 function renderAuth(app){

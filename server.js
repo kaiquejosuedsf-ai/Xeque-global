@@ -49,9 +49,9 @@ function ensureFounderRating(p) {
 }
 
 // ---------- persistência ----------
-let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1 };
+let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1 };
 try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
-for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles"]) if (!Array.isArray(db[k])) db[k] = [];
+for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges"]) if (!Array.isArray(db[k])) db[k] = [];
 if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
 function save() { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }
 
@@ -334,6 +334,31 @@ function updateTournamentAfterGame(game) {
   save();
 }
 
+// ---------- Desafio direto ----------
+// Desafio pendente expira em 5 minutos. Quem desafia joga de brancas.
+const CHALLENGE_TTL_MS = 5 * 60_000;
+function pruneChallenges() {
+  const now = Date.now();
+  const before = db.challenges.length;
+  db.challenges = db.challenges.filter((c) => c.status !== "pending" || now < c.expiresAt);
+  if (db.challenges.length !== before) save();
+}
+function pubChallenge(c) {
+  const from = playerById(c.fromId), to = playerById(c.toId);
+  return { id: c.id, fromId: c.fromId, fromName: from?.name ?? "?", fromRating: from?.rating ?? 1200, toId: c.toId, toName: to?.name ?? "?", toRating: to?.rating ?? 1200, timeControl: c.timeControl, variant: c.variant, status: c.status, createdAt: c.createdAt, expiresAt: c.expiresAt };
+}
+function challengesFor(me) {
+  pruneChallenges();
+  const pending = db.challenges.filter((c) => c.status === "pending");
+  return {
+    incoming: pending.filter((c) => c.toId === me.id).map(pubChallenge),
+    outgoing: pending.filter((c) => c.fromId === me.id).map(pubChallenge),
+  };
+}
+function hasActiveGame(playerId) {
+  return db.games.some((g) => g.status === "active" && (g.whiteId === playerId || g.blackId === playerId));
+}
+
 // ---------- API ----------
 async function readJson(req) {
   let s = "";
@@ -471,6 +496,7 @@ const routes = {
     const leaders = [...db.players].sort((a, b) => b.rating - a.rating || a.id - b.id).slice(0, 20);
     return {
       myStatus, myGameId, myTimeControl, waitingCount: db.queue.length,
+      challenges: me ? challengesFor(me) : { incoming: [], outgoing: [] },
       timeControls: Object.entries(TIME_CONTROLS).map(([k, v]) => ({ key: k, label: v.label })),
       liveGames: live.map((g) => ({ id: g.id, whiteName: nameOf(g.whiteId), blackName: nameOf(g.blackId), timeControl: g.timeControl, variant: g.variant, moveCount: parseMoves(g.moves).length })),
       myRecent: recent.map((g) => ({ id: g.id, opponentName: nameOf(g.whiteId === me.id ? g.blackId : g.whiteId), myColor: g.whiteId === me.id ? "w" : "b", result: g.result, endReason: g.endReason, timeControl: g.timeControl, finishedAt: new Date(g.updatedAt).toISOString() })),
@@ -499,6 +525,52 @@ const routes = {
   "POST /api/leave-queue": async ({ body, headers }) => {
     const me = authPlayer({ body, headers });
     if (me) { db.queue = db.queue.filter((e) => e.playerId !== me.id); save(); }
+    return { ok: true };
+  },
+  // --- Desafio direto (convite para um jogador específico) ---
+  "GET /api/challenges": ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    return challengesFor(me);
+  },
+  "POST /api/challenge": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const target = playerByName(body.username);
+    if (!target) err("Jogador não encontrado. Confira o nome de usuário.", 404);
+    if (target.id === me.id) err("Você não pode desafiar a si mesmo.");
+    if (!TIME_CONTROLS[body.timeControl]) err("Ritmo inválido.");
+    if (!["padrao", "chess960", "australiana"].includes(body.variant || "padrao")) err("Variante inválida.");
+    if (hasActiveGame(me.id)) err("Você já está numa partida. Termine-a antes de desafiar alguém.");
+    if (hasActiveGame(target.id)) err(`${target.name} já está numa partida. Tente de novo depois.`);
+    pruneChallenges();
+    // Um desafio pendente por par: o novo substitui o antigo.
+    db.challenges = db.challenges.filter((c) => !(c.status === "pending" && c.fromId === me.id && c.toId === target.id));
+    const now = Date.now();
+    const c = { id: db.nextChallengeId++, fromId: me.id, toId: target.id, timeControl: body.timeControl, variant: body.variant || "padrao", status: "pending", createdAt: now, expiresAt: now + CHALLENGE_TTL_MS };
+    db.challenges.push(c); save();
+    return { challenge: pubChallenge(c) };
+  },
+  "POST /api/challenge/respond": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const c = db.challenges.find((x) => x.id === Number(body.challengeId));
+    if (!c || c.status !== "pending") err("Desafio não encontrado ou já respondido.", 404);
+    if (c.toId !== me.id) err("Esse desafio não é para você.", 403);
+    if (Date.now() >= c.expiresAt) { c.status = "expired"; save(); err("O desafio expirou (vale 5 minutos). Peça para desafiarem você de novo."); }
+    if (!body.accept) { c.status = "declined"; save(); return { status: "declined", gameId: null }; }
+    const challenger = playerById(c.fromId);
+    if (!challenger) { c.status = "expired"; save(); err("O desafiante não existe mais."); }
+    if (hasActiveGame(me.id) || hasActiveGame(challenger.id)) err("Um dos dois já está numa partida.");
+    // Quem desafia joga de brancas.
+    const game = newGame(challenger.id, me.id, c.timeControl, { variant: c.variant });
+    db.games.push(game);
+    c.status = "accepted"; save(); broadcastGame(game);
+    return { status: "accepted", gameId: game.id };
+  },
+  "POST /api/challenge/cancel": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const c = db.challenges.find((x) => x.id === Number(body.challengeId));
+    if (!c || c.status !== "pending") err("Desafio não encontrado ou já respondido.", 404);
+    if (c.fromId !== me.id) err("Só quem desafiou pode cancelar.", 403);
+    c.status = "cancelled"; save();
     return { ok: true };
   },
   "GET /api/game": ({ q, headers }) => {
