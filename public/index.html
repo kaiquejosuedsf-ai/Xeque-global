@@ -351,7 +351,10 @@ async function onSquare(sq){
     return;
   }
   selected=sq;
-  try{const r=await api(`/api/legal?id=${gameId}&from=${sq}`);legal=r.moves;}catch{legal=[];}
+  // Jogo contra o computador: os lances legais vêm do jogo bot
+  // (botGameId). Antes o cliente pedia /api/legal?id=null, o servidor
+  // devolvia moves: [] e nenhum lance do jogador era feito.
+  try{const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${sq}`:`/api/legal?id=${gameId}&from=${sq}`);legal=r.moves;}catch{legal=[];}
   render();
 }
 function openGame(id){gameId=id;game=null;lastGameSig='';selected=null;legal=[];if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}

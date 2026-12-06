@@ -851,6 +851,15 @@ const routes = {
     return { game: game ? toGameState(game, authPlayer({ q, headers })) : null };
   },
   "GET /api/legal": ({ q }) => {
+    // Jogo contra o computador: o cliente pede os lances legais do jogo
+    // bot (gameId é null nesse caso, e sem o botGameId o servidor devolvia
+    // sempre moves: [] — por isso nenhum lance do jogador era feito).
+    if (q.botGameId) {
+      const bg = db.botGames.find((x) => x.id === Number(q.botGameId));
+      if (!bg || !/^[a-h][1-8]$/.test(q.from || "")) return { moves: [] };
+      const chess = new Chess(bg.fen);
+      return { moves: chess.moves({ square: q.from, verbose: true }).map((m) => m.to) };
+    }
     const game = db.games.find((g) => g.id === Number(q.id));
     if (!game || !/^[a-h][1-8]$/.test(q.from || "")) return { moves: [] };
     const chess = new Chess(game.fen);

@@ -263,6 +263,32 @@ try {
   const eloAfterBot = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;
   check("partida contra o computador não muda o Elo do ranking", eloAfterBot === eloBeforeBot, `Elo antes=${eloBeforeBot} depois=${eloAfterBot}`);
 
+  // Regressão: o lance do jogador contra o computador não era feito — o
+  // cliente pedia /api/legal?id=null (gameId é null no jogo bot) e recebia
+  // moves: [], então nenhuma casa de destino era aceita e o lance nunca
+  // era enviado. Agora /api/legal aceita botGameId.
+  const botL = await post("/api/bot/new", { level: "medio", color: "w", timeControl: "none" }, t1);
+  const legalE2 = await api(`/api/legal?botGameId=${botL.botGame.id}&from=e2`);
+  check("computador: /api/legal com botGameId devolve e3/e4 para o peão e2", legalE2.moves.includes("e3") && legalE2.moves.includes("e4") && legalE2.moves.length === 2, `lances=${legalE2.moves.join(",")}`);
+  const legalEmpty = await api(`/api/legal?botGameId=${botL.botGame.id}&from=e4`);
+  check("computador: /api/legal com botGameId não devolve lances de casa vazia", legalEmpty.moves.length === 0);
+  // Fluxo completo como o cliente faz: lances legais -> lance -> resposta do computador.
+  const botL2 = await post("/api/bot/move", { botGameId: botL.botGame.id, from: "e2", to: "e4" }, t1);
+  check("computador: fluxo legal->lance faz o jogador jogar e o computador responder", botL2.botGame.moves.length === 2 && botL2.botGame.moves[0] === "e4");
+  // Jogador de pretas: lances legais do peão e7 depois do primeiro lance do computador.
+  const botLB = await post("/api/bot/new", { level: "medio", color: "b", timeControl: "none" }, t1);
+  const legalE7 = await api(`/api/legal?botGameId=${botLB.botGame.id}&from=e7`);
+  check("computador: jogador de pretas tem lances legais em e7 após o computador jogar", legalE7.moves.includes("e5") && legalE7.moves.includes("e6"), `lances=${legalE7.moves.join(",")}`);
+  const botLB2 = await post("/api/bot/move", { botGameId: botLB.botGame.id, from: "e7", to: "e5" }, t1);
+  check("computador: jogador de pretas joga e7-e5 e o computador responde", botLB2.botGame.moves.length === 3);
+  // Com relógio e cor aleatória.
+  const botLC = await post("/api/bot/new", { level: "dificil", color: "random", timeControl: "3+2" }, t1);
+  const fromSq = botLC.botGame.myColor === "w" ? "e2" : "e7";
+  const legalC = await api(`/api/legal?botGameId=${botLC.botGame.id}&from=${fromSq}`);
+  check("computador: com relógio 3+2 e cor aleatória, há lances legais", legalC.moves.length >= 2, `cor=${botLC.botGame.myColor} lances=${legalC.moves.join(",")}`);
+  const botLC2 = await post("/api/bot/move", { botGameId: botLC.botGame.id, from: fromSq, to: legalC.moves[legalC.moves.length - 1] }, t1);
+  check("computador: com relógio, o lance é feito e o computador responde", botLC2.botGame.moves.length === (botLC.botGame.myColor === "w" ? 2 : 3) && botLC2.botGame.status === "active");
+
   const mig = await api("/api/migrate/lichess?username=KaiqueMG");
   check("migração Lichess KaiqueMG (API ou dado conhecido)", mig.username === "KaiqueMG", `fonte=${mig.source}`);
   const link = await post("/api/migrate/link", { platform: "lichess", username: "KaiqueMG" }, t1);
