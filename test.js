@@ -72,6 +72,31 @@ try {
   check("quem desafia joga de brancas", cg.white.id === r1.profile.id && cg.status === "active");
   await post("/api/resign", { gameId: acc.gameId }, t1);
 
+  // Sem relógio (tempo livre): fila, desafio e torneio aceitam "none",
+  // a partida nasce sem relógio e nenhum lance sofre bandeira de tempo.
+  const lobbyTc = await api("/api/lobby", { token: t1 });
+  check("sem relógio: 'Sem relógio' aparece na lista de ritmos", lobbyTc.timeControls.some((t) => t.key === "none" && t.label === "Sem relógio"));
+  const nq1 = await post("/api/queue", { timeControl: "none" }, t1);
+  check("jogador 1 entra na fila sem relógio", nq1.status === "queued");
+  const nq2 = await post("/api/queue", { timeControl: "none" }, t2);
+  check("fila sem relógio casa a partida", nq2.status === "matched" && nq2.gameId, `jogo=${nq2.gameId}`);
+  const ng = (await api(`/api/game?id=${nq2.gameId}`, { token: t1 })).game;
+  check("partida sem relógio nasce sem relógio (whiteMs/blackMs nulos)", ng.timeControl === "none" && ng.whiteMs === null && ng.blackMs === null);
+  const nw = ng.white.id === r1.profile.id ? t1 : t2;
+  const nb2 = nw === t1 ? t2 : t1;
+  await post("/api/move", { gameId: nq2.gameId, from: "e2", to: "e4" }, nw);
+  await post("/api/move", { gameId: nq2.gameId, from: "e7", to: "e5" }, nb2);
+  const ng2 = (await api(`/api/game?id=${nq2.gameId}`, { token: t1 })).game;
+  check("partida sem relógio continua ativa após lances, sem bandeira de tempo", ng2.status === "active" && ng2.whiteMs === null && ng2.blackMs === null && ng2.moves.length === 2);
+  await post("/api/resign", { gameId: nq2.gameId }, nb2);
+  const chNone = await post("/api/challenge", { username: u2, timeControl: "none", variant: "padrao" }, t1);
+  const accNone = await post("/api/challenge/respond", { challengeId: chNone.challenge.id, accept: true }, t2);
+  const cgNone = (await api(`/api/game?id=${accNone.gameId}`, { token: t1 })).game;
+  check("desafio direto sem relógio cria partida sem relógio", cgNone.timeControl === "none" && cgNone.whiteMs === null);
+  await post("/api/resign", { gameId: accNone.gameId }, t1);
+  const tourNone = await post("/api/tournaments", { name: "Teste Sem Relógio", format: "suico", variant: "padrao", timeControl: "none", spots: 4 }, t1);
+  check("torneio sem relógio é criado", !!tourNone.tournament?.id && tourNone.tournament.timeControl === "none");
+
   const tr = await api("/api/training", { token: t1 });
   check("treino: 5 problemas do dia + acervo de 12", tr.daily.length === 5 && tr.catalog.length === 12);
   const learn = await api("/api/learn");
@@ -92,6 +117,10 @@ try {
   check("doações: endpoint devolve chave Pix em formato UUID e valores R$2/5/10/25", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(don.pixKey || "") && JSON.stringify(don.amounts) === JSON.stringify([2, 5, 10, 25]));
   const home = await fetch(BASE + "/").then((r) => r.text());
   check("ritmo: página guarda a escolha do ritmo/variante ao recriar os selects (não volta para Bullet)", home.includes("selTc===t.key") && home.includes("tcSel") && home.includes("onchange") && home.includes("Doações") && home.includes("pixKey"));
+  check("tabuleiro: a cada 500ms só o relógio é atualizado por texto (tickClocks), sem recriar o tabuleiro", home.includes("tickClocks") && home.includes("setInterval(()=>{if((gameId||botGameId)&&game)tickClocks();},500)") && !home.includes("renderGame($('#app'));},500)"));
+  check("seleção: atualização só redesenha com lance novo e nunca apaga a seleção do jogador", home.includes("gameSig") && home.includes("validateSelection") && home.includes("lastGameSig"));
+  check("lobby: não recria a tela enquanto o jogador digita ou escolhe num campo", home.includes("interacting") && home.includes("activeElement"));
+  check("sem relógio: opção 'Sem relógio' na página inicial", home.includes("Sem relógio"));
   check("partida criada na fila usa o ritmo escolhido (Blitz 5+0)", g.timeControl === "5+0");
 
   // Jogar contra o computador (treino, sem Elo)

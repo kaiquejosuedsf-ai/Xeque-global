@@ -27,6 +27,8 @@ export const TIME_CONTROLS = {
   "15+10": { initialMs: 900_000, incrementMs: 10_000, label: "Rápida 15+10" },
   "30+20": { initialMs: 1_800_000, incrementMs: 20_000, label: "Clássico 30+20" },
   "60+30": { initialMs: 3_600_000, incrementMs: 30_000, label: "Clássico 60+30" },
+  // Tempo livre: sem relógio, sem pressão e sem bandeira de tempo.
+  "none": { initialMs: null, incrementMs: 0, label: "Sem relógio" },
 };
 const HONOR_TITLES = [
   { abbr: "XGM", name: "Xeque Grande Mestre", min: 2500 },
@@ -98,6 +100,8 @@ function requireAuth(ctx) {
 // ---------- regras ----------
 const parseMoves = (json) => { try { const v = JSON.parse(json); return Array.isArray(v) ? v.filter((m) => typeof m === "string") : []; } catch { return []; } };
 function liveClocks(game, nowMs) {
+  // Sem relógio: não há contagem nem bandeira de tempo.
+  if (game.timeControl === "none") return { whiteMs: null, blackMs: null };
   if (game.status !== "active") return { whiteMs: game.whiteMs, blackMs: game.blackMs };
   const moves = parseMoves(game.moves);
   if (!moves.length) return { whiteMs: game.whiteMs, blackMs: game.blackMs };
@@ -129,7 +133,7 @@ function applyResult(game, result, reason, clocks) {
   if (game.tournamentId) updateTournamentAfterGame(game);
 }
 function settleTimeout(game) {
-  if (game.status !== "active") return game;
+  if (game.status !== "active" || game.timeControl === "none") return game;
   const clocks = liveClocks(game, Date.now());
   const turn = new Chess(game.fen).turn();
   if (!((turn === "w" && clocks.whiteMs <= 0) || (turn === "b" && clocks.blackMs <= 0))) return game;
@@ -736,7 +740,7 @@ const routes = {
     if (chess.turn() !== myColor) err("Não é o seu lance.");
     const nowMs = Date.now(), clocks = liveClocks(game, nowMs);
     const myClock = myColor === "w" ? clocks.whiteMs : clocks.blackMs;
-    if (myClock <= 0) err("Seu tempo acabou.");
+    if (game.timeControl !== "none" && myClock <= 0) err("Seu tempo acabou.");
     const moves = parseMoves(game.moves);
     const now = Date.now();
     // Largar peça do bolso (variante Australiana).
@@ -748,7 +752,7 @@ const routes = {
       const newFen = fenDrop(game.fen, piece, myColor, body.to);
       if (!newFen) err("Não dá para largar a peça aí.");
       pocket.splice(pocket.indexOf(piece), 1);
-      const remaining = myClock + game.incrementMs;
+      const remaining = game.timeControl === "none" ? null : myClock + game.incrementMs;
       Object.assign(game, { fen: newFen, moves: JSON.stringify([...moves, `${piece.toUpperCase()}@${body.to}`]), whiteMs: myColor === "w" ? remaining : clocks.whiteMs, blackMs: myColor === "b" ? remaining : clocks.blackMs, turnStartedAt: now, drawOfferBy: null, updatedAt: now });
       save(); broadcastGame(game);
       return { game: toGameState(game, me) };
@@ -761,7 +765,7 @@ const routes = {
       const pocket = myColor === "w" ? game.pockets.white : game.pockets.black;
       pocket.push(move.captured);
     }
-    const remaining = myClock + game.incrementMs;
+    const remaining = game.timeControl === "none" ? null : myClock + game.incrementMs;
     Object.assign(game, {
       fen: chess.fen(), moves: JSON.stringify([...moves, move.san]),
       whiteMs: myColor === "w" ? remaining : clocks.whiteMs,

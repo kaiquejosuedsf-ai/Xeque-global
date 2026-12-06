@@ -62,15 +62,47 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const headers=()=>({'Content-Type':'application/json', ...(token?{Authorization:'Bearer '+token}:{})});
 const api=async(p,o={})=>{const r=await fetch(p,{headers:headers(),...o});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Erro');return j;};
 const post=(p,b)=>api(p,{method:'POST',body:JSON.stringify({...b,guestId,token})});
-const fmt=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+const fmt=ms=>{if(ms==null)return '—';ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+const tcLabel=k=>k==='none'?'Sem relógio':(lobby?.timeControls||[]).find(t=>t.key===k)?.label||k;
+// Assinatura do estado da partida/lobby: só redesenhar quando algo mudou de
+// verdade (lance novo, fim de partida, oferta...). O relógio é atualizado
+// sozinho, por texto, sem reconstruir o tabuleiro.
+let lastGameSig='', lobbySig='';
+function gameSig(g){return [g.fen,g.moves.join(','),g.status,g.result||'',g.endReason||'',g.drawOfferBy??'',g.rematchOfferBy??'',g.rematchGameId??'',JSON.stringify(g.pockets||{})].join('|');}
+function validateSelection(){
+  if(!selected||selected.startsWith('drop:')||!game)return;
+  const b=fenBoard(game.fen),r=8-(+selected[1]),c='abcdefgh'.indexOf(selected[0]);
+  const p=b[r]&&b[r][c];
+  const mine=game.myColor==='w'?(p&&p===p.toUpperCase()):(p&&p===p.toLowerCase());
+  if(!mine){selected=null;legal=[];}
+}
+// Atualiza só o relógio (texto e cores), sem tocar no tabuleiro nem na
+// seleção do jogador. Chamado a cada 500ms durante a partida.
+function tickClocks(){
+  if(!game||game.status!=='active'||game.timeControl==='none')return;
+  const c=clocksNow();
+  const w=$('#clockW'),b=$('#clockB');
+  if(w){w.textContent=`♔ ${game.white.name} (${game.white.rating}) — ${fmt(c.whiteMs)}`;w.classList.toggle('low',c.whiteMs<30000);w.classList.toggle('turn',game.turn==='w');}
+  if(b){b.textContent=`♚ ${game.black.name} (${game.black.rating}) — ${fmt(c.blackMs)}`;b.classList.toggle('low',c.blackMs<30000);b.classList.toggle('turn',game.turn==='b');}
+}
 function fenBoard(fen){const rows=fen.split(' ')[0].split('/');const b=[];for(const r of rows){const row=[];for(const c of r){if(/\d/.test(c))for(let i=0;i<+c;i++)row.push(null);else row.push(c);}b.push(row);}return b;}
 function sqName(r,c){return 'abcdefgh'[c]+(8-r);}
-function clocksNow(){if(!game)return{whiteMs:0,blackMs:0};const el=Date.now()-fetchedAt;if(game.status!=='active'||!game.moves.length)return{whiteMs:game.whiteMs,blackMs:game.blackMs};return game.turn==='w'?{whiteMs:Math.max(0,game.whiteMs-el),blackMs:game.blackMs}:{whiteMs:game.whiteMs,blackMs:Math.max(0,game.blackMs-el)};}
+function clocksNow(){if(!game||game.timeControl==='none')return{whiteMs:null,blackMs:null};const el=Date.now()-fetchedAt;if(game.status!=='active'||!game.moves.length)return{whiteMs:game.whiteMs,blackMs:game.blackMs};return game.turn==='w'?{whiteMs:Math.max(0,game.whiteMs-el),blackMs:game.blackMs}:{whiteMs:game.whiteMs,blackMs:Math.max(0,game.blackMs-el)};}
 function eyeBtn(id){return `<button type="button" class="eye" data-eye="${id}" title="Mostrar/ocultar senha">👁️</button>`;}
 function bindEyes(root=document){root.querySelectorAll('[data-eye]').forEach(b=>b.onclick=()=>{const i=document.getElementById(b.dataset.eye);if(i)i.type=i.type==='password'?'text':'password';});}
 async function loadMe(){try{const r=await api('/api/me?guestId='+guestId);profile=r.profile;}catch{profile=null;}}
-async function refreshLobby(){try{lobby=await api('/api/lobby?guestId='+guestId);if(lobby.myStatus==='playing'&&lobby.myGameId){openGame(lobby.myGameId);return;}if(!gameId&&!botGameId&&view==='jogar')render();}catch(e){}}
-async function refreshGame(){if(!gameId)return;try{const r=await api('/api/game?id='+gameId+'&guestId='+guestId);if(!r.game){gameId=null;render();return;}game=r.game;fetchedAt=Date.now();render();}catch(e){}}
+async function refreshLobby(){try{lobby=await api('/api/lobby?guestId='+guestId);if(lobby.myStatus==='playing'&&lobby.myGameId){openGame(lobby.myGameId);return;}if(!gameId&&!botGameId&&view==='jogar'){
+  // Não recriar a tela enquanto o jogador digita ou escolhe num campo:
+  // o dado já chegou, e o próximo ciclo redesenha quando ele terminar.
+  const ae=document.activeElement;
+  const interacting=ae&&(ae.tagName==='INPUT'||ae.tagName==='SELECT'||ae.tagName==='TEXTAREA')&&$('#app')?.contains(ae);
+  const sig=JSON.stringify([lobby.myStatus,lobby.myTimeControl,lobby.waitingCount,lobby.challenges,lobby.liveGames,lobby.myRecent,lobby.leaderboard]);
+  if(sig!==lobbySig&&!interacting){lobbySig=sig;render();}
+}}catch(e){}}
+async function refreshGame(){if(!gameId)return;try{const r=await api('/api/game?id='+gameId+'&guestId='+guestId);if(!r.game){gameId=null;render();return;}
+  const sig=gameSig(r.game);fetchedAt=Date.now();
+  if(game&&sig===lastGameSig){game=r.game;tickClocks();return;} // nada mudou: só o relógio
+  game=r.game;lastGameSig=sig;validateSelection();render();}catch(e){}}
 let ws=null;
 function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=()=>refreshGame();}catch{}}
 function tabsHtml(){
@@ -91,17 +123,17 @@ function render(){
   if(view==='perfil')return renderProfile(app,h);
   // Jogar
   h+=`<div class="card"><b>${esc(profile.name)}</b> <span class="badge">${esc(profile.title?.label||'')}</span> ${profile.title?.founder?'· Fundador':''} · Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D</div>`;
-  h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao"${selVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selVar==='australiana'?' selected':''}>Australiana</option></select></label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${lobby.myTimeControl}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
+  h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao"${selVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selVar==='australiana'?' selected':''}>Australiana</option></select></label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${tcLabel(lobby.myTimeControl)}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
   // Desafio direto: convidar um jogador pelo nome de usuário.
   const ch=lobby?.challenges||{incoming:[],outgoing:[]};
   h+=`<div class="card"><h2>⚔️ Desafio direto</h2><p class="muted">Desafie um amigo pelo nome de usuário — quem desafia joga de brancas. O desafio vale 5 minutos.</p><div class="row"><input id="chName" placeholder="Nome de usuário do amigo" maxlength="24" value="${esc(challengeName)}"><label>Ritmo <select id="chTc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selChTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="chVar"><option value="padrao"${selChVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selChVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selChVar==='australiana'?' selected':''}>Australiana</option></select></label><button id="chBtn">Desafiar</button></div><span id="chMsg">${challengeMsg?esc(challengeMsg):''}</span>`;
-  if(ch.incoming.length)h+=`<h3>Desafios recebidos</h3>${ch.incoming.map(c=>`<div class="row"><span><b>${esc(c.fromName)}</b> (${c.fromRating}) quer jogar com você · ${esc(c.timeControl)} · ${esc(c.variant)}</span><button data-ch-accept="${c.id}">Aceitar</button><button class="sec" data-ch-decline="${c.id}">Recusar</button></div>`).join('')}`;
-  if(ch.outgoing.length)h+=`<h3>Desafios enviados</h3>${ch.outgoing.map(c=>`<div class="row"><span>Aguardando <b>${esc(c.toName)}</b> (${c.toRating}) · ${esc(c.timeControl)} · ${esc(c.variant)}</span><button class="sec" data-ch-cancel="${c.id}">Cancelar</button></div>`).join('')}`;
+  if(ch.incoming.length)h+=`<h3>Desafios recebidos</h3>${ch.incoming.map(c=>`<div class="row"><span><b>${esc(c.fromName)}</b> (${c.fromRating}) quer jogar com você · ${tcLabel(c.timeControl)} · ${esc(c.variant)}</span><button data-ch-accept="${c.id}">Aceitar</button><button class="sec" data-ch-decline="${c.id}">Recusar</button></div>`).join('')}`;
+  if(ch.outgoing.length)h+=`<h3>Desafios enviados</h3>${ch.outgoing.map(c=>`<div class="row"><span>Aguardando <b>${esc(c.toName)}</b> (${c.toRating}) · ${tcLabel(c.timeControl)} · ${esc(c.variant)}</span><button class="sec" data-ch-cancel="${c.id}">Cancelar</button></div>`).join('')}`;
   h+=`</div>`;
-  h+=`<div class="card"><h2>🤖 Jogar contra o computador</h2><p class="muted">Treino — não vale Elo do ranking. O computador responde logo após o seu lance.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc"><option value="none" selected>Sem relógio</option>${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
+  h+=`<div class="card"><h2>🤖 Jogar contra o computador</h2><p class="muted">Treino — não vale Elo do ranking. O computador responde logo após o seu lance.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc"><option value="none" selected>Sem relógio</option>${(lobby?.timeControls||[]).filter(t=>t.key!=='none').map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
   if(lobby){
-    if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${g.timeControl} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
-    if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.timeControl}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
+    if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
+    if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
     if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500. Kaique, fundador, tem 2500 de Elo.</p></div>`;
   }
   app.innerHTML=h; bindTabs(); bindEyes();
@@ -118,7 +150,7 @@ function render(){
   document.querySelectorAll('[data-ch-decline]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/respond',{challengeId:+b.dataset.chDecline,accept:false});challengeMsg='Desafio recusado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
   document.querySelectorAll('[data-ch-cancel]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/cancel',{challengeId:+b.dataset.chCancel});challengeMsg='Desafio cancelado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
-  const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
 }
 function renderAuth(app){
   let h=`<div class="card"><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
@@ -192,7 +224,7 @@ async function onPuzzleSquare(sq){
 }
 function renderTournaments(app,h){
   h+=`<div class="card"><h2>Criar torneio</h2><input id="tname" placeholder="Nome do torneio" maxlength="60"><select id="tfmt"><option value="suico"${selTFmt==='suico'?' selected':''}>Suíço</option><option value="mata-mata"${selTFmt==='mata-mata'?' selected':''}>Mata-mata</option><option value="round-robin"${selTFmt==='round-robin'?' selected':''}>Todos contra todos</option></select><select id="tvar"><option value="padrao"${selTVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selTVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selTVar==='australiana'?' selected':''}>Australiana</option></select><select id="ttc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select><select id="tspots"><option>4</option><option selected>8</option><option>16</option></select><button id="createT">Criar</button><span id="tmsg"></span></div>`;
-  h+=tournaments.map(t=>`<div class="card"><b>${esc(t.name)}</b> <span class="muted">${t.format} · ${t.variant} · ${t.timeControl} · ${t.players.length}/${t.spots} · ${t.status}</span>${t.championName?`<p>🏆 Campeão: <b>${esc(t.championName)}</b></p>`:''}<p class="muted">Classificação: ${t.standings.map(s=>`${esc(s.name)} ${s.points}`).join(' · ')||'—'}</p><div class="row"><button class="sec" data-join="${t.id}">Participar</button><button class="sec" data-start="${t.id}">Começar (criador)</button></div>${(t.pairings||[]).map(p=>`<p class="muted">Rodada ${t.currentRound}: ${esc(p.whiteName||'')} x ${esc(p.blackName||'')} ${p.gameId?`<button class="sec" data-watch="${p.gameId}">Ver</button>`:''}</p>`).join('')}</div>`).join('')||'<div class="card"><p class="muted">Nenhum torneio ainda. Crie o primeiro!</p></div>';
+  h+=tournaments.map(t=>`<div class="card"><b>${esc(t.name)}</b> <span class="muted">${t.format} · ${t.variant} · ${tcLabel(t.timeControl)} · ${t.players.length}/${t.spots} · ${t.status}</span>${t.championName?`<p>🏆 Campeão: <b>${esc(t.championName)}</b></p>`:''}<p class="muted">Classificação: ${t.standings.map(s=>`${esc(s.name)} ${s.points}`).join(' · ')||'—'}</p><div class="row"><button class="sec" data-join="${t.id}">Participar</button><button class="sec" data-start="${t.id}">Começar (criador)</button></div>${(t.pairings||[]).map(p=>`<p class="muted">Rodada ${t.currentRound}: ${esc(p.whiteName||'')} x ${esc(p.blackName||'')} ${p.gameId?`<button class="sec" data-watch="${p.gameId}">Ver</button>`:''}</p>`).join('')}</div>`).join('')||'<div class="card"><p class="muted">Nenhum torneio ainda. Crie o primeiro!</p></div>';
   app.innerHTML=h; bindTabs();
   const tf=$('#tfmt'); if(tf) tf.onchange=(e)=>{selTFmt=e.target.value;};
   const tv=$('#tvar'); if(tv) tv.onchange=(e)=>{selTVar=e.target.value;};
@@ -205,7 +237,7 @@ function renderTournaments(app,h){
 function renderLive(app,h){
   const w=liveData?.world;
   h+=`<div class="card"><h2>🏆 ${esc(w?.event||'Mundial')}</h2><p><b>${esc(w?.players?.[0]||'Gukesh')}</b> ${w?.score?.Gukesh??'–'} x ${w?.score?.Sindarov??'–'} <b>${esc(w?.players?.[1]||'Sindarov')}</b></p><p class="muted">${esc(w?.place||'')} · ${w?.gamesPlayed||0} partidas · Próxima: ${esc(w?.nextGame||'')}</p><p class="muted">Fonte: ${esc(w?.source||'')}</p><p class="muted">Resultados: ${(w?.results||[]).join(' · ')}</p></div>`;
-  h+=`<div class="card"><h2>Partidas ao vivo do Xeque Global</h2>${(liveData?.liveGames||[]).map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.white.name)} x ${esc(g.black.name)}</button><span class="muted">${g.timeControl} · ${g.moves.length} lances</span></div>`).join('')||'<p class="muted">Nenhuma partida ao vivo agora.</p>'}</div>`;
+  h+=`<div class="card"><h2>Partidas ao vivo do Xeque Global</h2>${(liveData?.liveGames||[]).map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.white.name)} x ${esc(g.black.name)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.moves.length} lances</span></div>`).join('')||'<p class="muted">Nenhuma partida ao vivo agora.</p>'}</div>`;
   app.innerHTML=h; bindTabs();
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
 }
@@ -240,14 +272,15 @@ function renderProfile(app,h){
   $('#logoutBtn').onclick=async()=>{await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';render();};
 }
 function renderGame(app){
+  validateSelection();
   const c=clocksNow();const b=fenBoard(game.fen);
   const me=game.myColor;const myTurn=game.status==='active'&&me&&game.turn===me;
   const resultTxt=game.status==='finished'?(game.result==='1-0'?'Brancas venceram':game.result==='0-1'?'Pretas venceram':'Empate')+' ('+(game.endReason||'')+')':'';
   const isBot=game.kind==='bot';
-  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${(isBot&&game.timeControl==='none')?'<p class="muted">Sem relógio</p>':`<div class="clocks">
-    <span class="clock ${game.turn==='b'&&game.status==='active'?'turn':''} ${c.blackMs<30000?'low':''}">♚ ${esc(game.black.name)} (${game.black.rating}) — ${fmt(c.blackMs)}</span>
-    <span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span></div>`}
-  <p class="muted">${game.timeControl} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>
+  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
+    <span class="clock ${game.turn==='b'&&game.status==='active'?'turn':''} ${c.blackMs<30000?'low':''}" id="clockB">♚ ${esc(game.black.name)} (${game.black.rating}) — ${fmt(c.blackMs)}</span>
+    <span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}" id="clockW">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span></div>`}
+  <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>
   <div class="board">`;
   for(let r=0;r<8;r++)for(let col=0;col<8;col++){
     const sq=sqName(r,col);const p=b[r][col];
@@ -272,12 +305,12 @@ function renderGame(app){
   document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});
   const db=$('#drawBtn');if(db)db.onclick=async()=>{await post('/api/draw-offer',{gameId});refreshGame();};
   const rb=$('#resignBtn');if(rb)rb.onclick=async()=>{if(confirm('Desistir da partida?')){if(isBot){const r=await post('/api/bot/resign',{botGameId});game=r.botGame;render();}else{await post('/api/resign',{gameId});refreshGame();}}};
-  const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;selected=null;render();refreshLobby();};
+  const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;lastGameSig='';selected=null;render();refreshLobby();};
   const ad=$('#accDraw');if(ad)ad.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:true});refreshGame();};
   const dd=$('#decDraw');if(dd)dd.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:false});refreshGame();};
   const rm=$('#rematchBtn');if(rm)rm.onclick=async()=>{const r=await post('/api/rematch',{gameId});game=r.game;if(game.rematchGameId)openGame(game.rematchGameId);else refreshGame();};
   const gr=$('#goRematch');if(gr)gr.onclick=()=>openGame(game.rematchGameId);
-  $('#backBtn').onclick=()=>{gameId=null;botGameId=null;game=null;selected=null;render();refreshLobby();};
+  $('#backBtn').onclick=()=>{gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;render();refreshLobby();};
 }
 async function onSquare(sq){
   if(!game||game.status!=='active'||!game.myColor||game.turn!==game.myColor)return;
@@ -298,14 +331,16 @@ async function onSquare(sq){
   try{const r=await api(`/api/legal?id=${gameId}&from=${sq}`);legal=r.moves;}catch{legal=[];}
   render();
 }
-function openGame(id){gameId=id;game=null;selected=null;legal=[];if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}
+function openGame(id){gameId=id;game=null;lastGameSig='';selected=null;legal=[];if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}
 let deferredPrompt=null;
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;const b=$('#installBtn');if(b)b.style.display='inline-block';});
 document.addEventListener('click',e=>{if(e.target&&e.target.id==='installBtn'&&deferredPrompt){deferredPrompt.prompt();}});
 if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
 (async()=>{await loadMe();await refreshLobby();connectWS();
   setInterval(()=>{if(gameId)refreshGame();else if(view==='jogar'&&profile)refreshLobby();},3000);
-  setInterval(()=>{if((gameId||botGameId)&&game)renderGame($('#app'));},500);
+  // A cada 500ms só o relógio é atualizado (texto). O tabuleiro não é
+  // recriado: ele só redesenha quando chega um lance novo.
+  setInterval(()=>{if((gameId||botGameId)&&game)tickClocks();},500);
 })();
 </script>
 </body>
