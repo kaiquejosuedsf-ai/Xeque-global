@@ -2,7 +2,12 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 92/92 testes passaram
+## Resultado: 115/115 testes passaram
+
+- Tabuleiro virado para quem joga de pretas (online e contra o computador): as pretas ficam embaixo, as brancas em cima; coordenadas (letras/números) acompanham a virada; o relógio do jogador fica embaixo; quem só assiste vê do lado das brancas.
+- Som nos lances (WebAudio, sem ficheiros): clique no lance, som grave na captura, dois tons no xeque/xeque-mate; botão 🔊/🔇 no jogo, escolha guardada no aparelho.
+- Layout no PC: tabuleiro menor (máx. 460px, limitado pela altura da janela) para caber com os relógios sem rolar; no celular o tamanho não mudou (até 420px).
+- Computador joga em todos os níveis e cores: joga primeiro quando é de brancas e responde a cada lance do jogador (sequência de 4 lances testada), com e sem relógio.
 
 - Saúde da API, registro de 2 jogadores, login com senha errada recusado.
 - Conta nova "Kaique" é jogador normal: começa com 1200 Elo, sem título; o botão "Restaurar fundador" no Perfil volta a pôr 2500 Elo e o título XGM (outra conta não consegue restaurar).

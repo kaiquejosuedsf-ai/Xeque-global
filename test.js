@@ -289,6 +289,58 @@ try {
   const botLC2 = await post("/api/bot/move", { botGameId: botLC.botGame.id, from: fromSq, to: legalC.moves[legalC.moves.length - 1] }, t1);
   check("computador: com relógio, o lance é feito e o computador responde", botLC2.botGame.moves.length === (botLC.botGame.myColor === "w" ? 2 : 3) && botLC2.botGame.status === "active");
 
+  // Computador joga de brancas em todos os níveis: joga primeiro e
+  // responde a cada lance do jogador de pretas.
+  for (const lvl of ["facil", "medio", "dificil"]) {
+    const bB = await post("/api/bot/new", { level: lvl, color: "b", timeControl: "none" }, t1);
+    const firstOk = bB.botGame.myColor === "b" && bB.botGame.moves.length === 1;
+    const bB2 = await post("/api/bot/move", { botGameId: bB.botGame.id, from: "e7", to: "e5" }, t1);
+    check(`computador ${lvl === "facil" ? "Fácil" : lvl === "medio" ? "Médio" : "Difícil"}, jogador de pretas: computador joga primeiro e responde a e7-e5`, firstOk && bB2.botGame.moves.length === 3 && bB2.botGame.status === "active", `lances=${bB2.botGame.moves.join(",")}`);
+  }
+  // Computador Médio, jogador de pretas, com relógio 3+2.
+  const botMB = await post("/api/bot/new", { level: "medio", color: "b", timeControl: "3+2" }, t1);
+  // Depois do primeiro lance do computador (brancas), o relógio branco
+  // tem 180000 + 2000 de incremento = 182000; o preto ainda tem 180000.
+  check("computador Médio, jogador de pretas com relógio 3+2: computador joga primeiro", botMB.botGame.moves.length === 1 && botMB.botGame.whiteMs === 182000 && botMB.botGame.blackMs <= 180000 && botMB.botGame.blackMs > 179000, `lances=${botMB.botGame.moves.join(",")} relógios=${botMB.botGame.whiteMs}/${botMB.botGame.blackMs}`);
+  const botMB2 = await post("/api/bot/move", { botGameId: botMB.botGame.id, from: "e7", to: "e5" }, t1);
+  check("computador Médio, jogador de pretas com relógio: responde após e7-e5", botMB2.botGame.moves.length === 3 && botMB2.botGame.status === "active");
+  // Computador Médio, jogador de brancas: responde a cada lance numa
+  // sequência de lances (lances legais pedidos como o cliente faz).
+  const botSeq = await post("/api/bot/new", { level: "medio", color: "w", timeControl: "none" }, t1);
+  let seqMoves = 0;
+  for (const from of ["e2", "g1", "d2", "b1"]) {
+    const lg = await api(`/api/legal?botGameId=${botSeq.botGame.id}&from=${from}`);
+    if (!lg.moves.length) continue;
+    const mv = await post("/api/bot/move", { botGameId: botSeq.botGame.id, from, to: lg.moves[lg.moves.length - 1] }, t1);
+    seqMoves = mv.botGame.moves.length;
+    if (mv.botGame.status !== "active") break;
+  }
+  const seqEnd = await api(`/api/bot/game?id=${botSeq.botGame.id}`, { token: t1 });
+  check("computador Médio: responde a cada lance do jogador numa sequência de 4 lances", seqMoves >= 8 && (seqEnd.botGame.turn === "w" || seqEnd.botGame.status === "finished"), `lances=${seqMoves} vez=${seqEnd.botGame.turn}`);
+
+  // Tabuleiro virado para quem joga de pretas (o treinador jogou de
+  // pretas e via as peças brancas embaixo): renderGame vira o tabuleiro
+  // quando myColor é 'b' — vale para partida online e contra o computador;
+  // quem só assiste vê do lado das brancas. As coordenadas acompanham a
+  // virada e o relógio do jogador fica embaixo.
+  check("tabuleiro: jogador de pretas vê o tabuleiro virado (pretas embaixo, brancas em cima)", home.includes("const flipped = me === 'b'") && home.includes("'abcdefgh'[7 - c] + (r + 1)") && home.includes("sqAt(r,col)"));
+  check("tabuleiro: coordenadas acompanham a virada (letras embaixo, números à esquerda)", home.includes("coord-f") && home.includes("coord-r") && home.includes("coordF") && home.includes("coordR"));
+  check("tabuleiro: com a virada, o relógio do jogador fica embaixo (relógios trocam de lugar)", home.includes("clocksHtml") && home.includes("flipped ? clockWHtml + clockBHtml : clockBHtml + clockWHtml"));
+  // Som nos lances (WebAudio, sem ficheiros externos) + botão liga/desliga.
+  check("som: WebAudio sem ficheiros externos, com som de lance, captura e xeque", home.includes("AudioContext") && home.includes("playMoveSound") && home.includes("tone(440") && home.includes("tone(180") && home.includes("tone(520"));
+  check("som: botão liga/desliga no jogo e escolha guardada no aparelho", home.includes("soundBtn") && home.includes("Som: ligado") && home.includes("Som: desligado") && home.includes("xg-sound"));
+  check("som: toca quando chega um lance novo (do jogador, do oponente ou do computador)", home.includes("lastHeardMoves") && home.includes("playMoveSound(game.moves[game.moves.length-1])"));
+  // O script inteiro da página tem de continuar com sintaxe válida depois
+  // das mudanças (validação sem executar o código).
+  const scriptMatch = home.match(/<script>([\s\S]*)<\/script>/);
+  let scriptOk = false; try { new Function(scriptMatch[1]); scriptOk = true; } catch (e) { scriptOk = false; }
+  check("página: o script do jogo tem sintaxe válida (validação sem executar)", scriptOk);
+  // Layout: no PC o tabuleiro era de 560px e obrigava a rolar para ver o
+  // relógio; agora é menor e limitado pela altura da janela. No celular
+  // o tamanho não mudou (até 420px).
+  check("layout PC: tabuleiro menor no PC (máx. 460px, limitado pela altura da janela) para caber com os relógios sem rolar", home.includes("@media (min-width:768px){.board{width:max(320px,min(460px,calc(100vh - 330px)))}"));
+  check("layout celular: tamanho do tabuleiro no celular não mudou (até 420px)", home.includes(".board{display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);width:min(100%,420px)"));
+
   const mig = await api("/api/migrate/lichess?username=KaiqueMG");
   check("migração Lichess KaiqueMG (API ou dado conhecido)", mig.username === "KaiqueMG", `fonte=${mig.source}`);
   const link = await post("/api/migrate/link", { platform: "lichess", username: "KaiqueMG" }, t1);

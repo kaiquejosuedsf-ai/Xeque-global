@@ -19,8 +19,15 @@
   input,select{background:#262421;color:#ededed;border:1px solid #555;border-radius:6px;padding:9px;font-size:15px;margin:3px}
   .card{background:#262421;border-radius:10px;padding:14px;margin:10px 0}
   .board{display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);width:min(100%,420px);aspect-ratio:1/1;border:2px solid #444;margin:10px 0}
-  @media (min-width:768px){.board{width:560px}}
-  .sq{display:flex;align-items:center;justify-content:center;font-size:clamp(24px,7vw,42px);line-height:1;cursor:pointer;user-select:none;min-width:0;min-height:0}
+  /* No PC o tabuleiro era de 560px e obrigava a rolar a tela para ver o
+     relógio. Agora fica menor e limitado pela altura da janela, para o
+     tabuleiro e os relógios caberem sem rolar. No celular não muda nada. */
+  @media (min-width:768px){.board{width:max(320px,min(460px,calc(100vh - 330px)))}}
+  .sq{display:flex;align-items:center;justify-content:center;font-size:clamp(24px,7vw,42px);line-height:1;cursor:pointer;user-select:none;min-width:0;min-height:0;position:relative}
+  .coord{position:absolute;font-size:11px;font-weight:700;line-height:1;pointer-events:none}
+  .coord-f{right:3px;bottom:2px}
+  .coord-r{left:3px;top:2px}
+  .light .coord{color:#b58863}.dark .coord{color:#f0d9b5}
   .light{background:#f0d9b5}.dark{background:#b58863}
   .sq.sel{outline:3px solid #7fa650;outline-offset:-3px}
   .sq.legal{box-shadow:inset 0 0 0 3px rgba(127,166,80,.9)}
@@ -52,6 +59,25 @@ let token=localStorage.getItem('xg-token')||'';
 let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], fetchedAt=0;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
 let botGameId=null;
+// Som dos lances (WebAudio, sem ficheiros externos): clique curto no
+// lance normal, som grave na captura, dois tons no xeque/xeque-mate.
+// O botão 🔊/🔇 no jogo liga/desliga; a escolha fica guardada no aparelho.
+// O AudioContext é criado/retomado no primeiro toque, como o celular exige.
+let soundOn=localStorage.getItem('xg-sound')!=='off';
+let audioCtx=null, lastHeardMoves=0, heardGameId=null;
+function ensureAudio(){try{if(!audioCtx)audioCtx=new (window.AudioContext||window.webkitAudioContext)();if(audioCtx.state==='suspended')audioCtx.resume();}catch(e){}return audioCtx;}
+document.addEventListener('pointerdown',()=>{if(soundOn)ensureAudio();},{passive:true});
+function tone(freq,dur,type,vol,when){const ctx=audioCtx;if(!ctx)return;try{const o=ctx.createOscillator(),g=ctx.createGain();o.type=type||'sine';o.frequency.value=freq;const t=ctx.currentTime+(when||0);g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(vol||0.15,t+0.005);g.gain.exponentialRampToValueAtTime(0.0001,t+dur);o.connect(g);g.connect(ctx.destination);o.start(t);o.stop(t+dur+0.02);}catch(e){}}
+function playMoveSound(san){
+  if(!soundOn||!san)return;
+  if(!ensureAudio())return;
+  try{
+    if(san.includes('#')){tone(660,0.12,'sine',0.15,0);tone(880,0.18,'sine',0.15,0.12);} // xeque-mate
+    else if(san.includes('+')){tone(520,0.1,'sine',0.15,0);tone(780,0.15,'sine',0.15,0.09);} // xeque
+    else if(san.includes('x')){tone(180,0.12,'triangle',0.25,0);} // captura
+    else{tone(440,0.07,'triangle',0.2,0);} // lance normal: clique curto
+  }catch(e){}
+}
 let learn=null, tournaments=[], liveData=null, authMode='login', authMsg='';
 let challengeName='', challengeMsg='';
 // A escolha de ritmo/variante fica guardada no aparelho (localStorage):
@@ -281,6 +307,12 @@ function renderProfile(app,h){
 }
 function renderGame(app){
   validateSelection();
+  // Som: toca quando chega um lance novo (do jogador, do oponente ou do
+  // computador). Na primeira vez que a partida aparece não toca nada,
+  // para não soar os lances que já estavam lá.
+  const gid=gameId||botGameId;
+  if(heardGameId!==gid){heardGameId=gid;lastHeardMoves=game.moves.length;}
+  else if(game.moves.length>lastHeardMoves){playMoveSound(game.moves[game.moves.length-1]);lastHeardMoves=game.moves.length;}
   const c=clocksNow();const b=fenBoard(game.fen);
   const me=game.myColor;const myTurn=game.status==='active'&&me&&game.turn===me;
   const resultTxt=game.status==='finished'?(game.result==='1-0'?'Brancas venceram':game.result==='0-1'?'Pretas venceram':'Empate')+' ('+(game.endReason||'')+')':'';
@@ -300,14 +332,28 @@ function renderGame(app){
       eloLine=`<p><b>Elo — Brancas ${sgn(game.whiteDelta)} · Pretas ${sgn(game.blackDelta)}</b></p>`;
     }
   }
+  // Tabuleiro virado para quem joga de pretas: as pretas ficam embaixo
+  // (do lado do jogador) e as brancas em cima. Vale para a partida
+  // online e para o jogo contra o computador. Quem só assiste (myColor
+  // null) vê do lado das brancas, como antes.
+  const flipped = me === 'b';
+  const sqAt = (r, c) => flipped ? 'abcdefgh'[7 - c] + (r + 1) : sqName(r, c);
+  const clockBHtml = `<span class="clock ${game.turn==='b'&&game.status==='active'?'turn':''} ${c.blackMs<30000?'low':''}" id="clockB">♚ ${esc(game.black.name)} (${game.black.rating}) — ${fmt(c.blackMs)}</span>`;
+  const clockWHtml = `<span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}" id="clockW">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span>`;
+  // Com o tabuleiro virado, o relógio do jogador (pretas) fica embaixo.
+  const clocksHtml = flipped ? clockWHtml + clockBHtml : clockBHtml + clockWHtml;
   let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
-    <span class="clock ${game.turn==='b'&&game.status==='active'?'turn':''} ${c.blackMs<30000?'low':''}" id="clockB">♚ ${esc(game.black.name)} (${game.black.rating}) — ${fmt(c.blackMs)}</span>
-    <span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}" id="clockW">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span></div>`}
+    ${clocksHtml}</div>`}
   <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${eloLine}
   <div class="board">`;
   for(let r=0;r<8;r++)for(let col=0;col<8;col++){
-    const sq=sqName(r,col);const p=b[r][col];
-    h+=`<div class="sq ${(r+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''} ${selected===sq?'sel':''} ${legal.includes(sq)?'legal':''}" data-sq="${sq}">${p?PIECES[p]:''}</div>`;
+    const sq=sqAt(r,col);
+    const p=b[8-(+sq[1])]['abcdefgh'.indexOf(sq[0])];
+    // Coordenadas acompanham a virada: letra da coluna na linha de baixo,
+    // número da fileira na coluna da esquerda (do ponto de vista de quem vê).
+    const coordF=r===7?`<span class="coord coord-f">${sq[0]}</span>`:'';
+    const coordR=col===0?`<span class="coord coord-r">${sq[1]}</span>`:'';
+    h+=`<div class="sq ${(r+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''} ${selected===sq?'sel':''} ${legal.includes(sq)?'legal':''}" data-sq="${sq}">${coordR}${coordF}${p?PIECES[p]:''}</div>`;
   }
   h+=`</div><p class="moves">${game.moves.map((m,i)=>(i%2===0?(Math.floor(i/2)+1)+'. ':'')+m).join(' ')||'Sem lances ainda.'}</p>`;
   if(game.variant==='australiana')h+=`<p class="muted">Bolso — Brancas: ${game.pockets.white.join(', ')||'vazio'} · Pretas: ${game.pockets.black.join(', ')||'vazio'} — para largar uma peça, toque nela no bolso e depois numa casa vazia.</p><div class="row">${(me==='w'?game.pockets.white:me==='b'?game.pockets.black:[]).map(p=>`<button data-drop="${p}">${PIECES[me==='w'?p.toUpperCase():p.toLowerCase()]}</button>`).join('')}</div>`;
@@ -322,8 +368,9 @@ function renderGame(app){
     else h+=`<button id="rematchBtn">Pedir revanche</button>`;
     if(game.rematchGameId)h+=`<button id="goRematch">Ir para a revanche</button>`;
   }
-  h+=`<button class="sec" id="backBtn">Voltar ao lobby</button></div><span id="msg"></span></div>`;
+  h+=`<button class="sec" id="soundBtn">${soundOn?'🔊 Som: ligado':'🔇 Som: desligado'}</button><button class="sec" id="backBtn">Voltar ao lobby</button></div><span id="msg"></span></div>`;
   app.innerHTML=h;
+  const sb=$('#soundBtn');if(sb)sb.onclick=()=>{soundOn=!soundOn;localStorage.setItem('xg-sound',soundOn?'on':'off');if(soundOn)playMoveSound('e4');render();};
   document.querySelectorAll('.sq').forEach(el=>el.onclick=()=>onSquare(el.dataset.sq));
   document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});
   const db=$('#drawBtn');if(db)db.onclick=async()=>{await post('/api/draw-offer',{gameId});refreshGame();};
