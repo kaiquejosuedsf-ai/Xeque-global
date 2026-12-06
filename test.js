@@ -84,7 +84,11 @@ try {
   const noAcct = await post("/api/login", { username: "Ninguem" + tag, password: "qualquer" }).then(() => "").catch((e) => e.message);
   check("login de conta inexistente avisa que a conta não existe (não erro genérico)", noAcct.includes("não existe neste servidor") && noAcct.includes("crie a conta novamente"));
   const founder = await post("/api/register", { username: "KaiqueTeste" + tag, password: "senha123" });
-  check("fundador Kaique começa com 2500 Elo", founder.profile.rating === 2500 && founder.profile.title?.abbr === "XGM", `Elo=${founder.profile.rating}`);
+  check("conta nova Kaique é jogador normal: começa com 1200 Elo, sem título", founder.profile.rating === 1200 && !founder.profile.title, `Elo=${founder.profile.rating}`);
+  const restoreOther = await post("/api/founder/restore", {}, t1).then(() => false).catch(() => true);
+  check("outra conta não consegue restaurar o fundador", restoreOther);
+  const restored = await post("/api/founder/restore", {}, founder.token);
+  check("restaurar fundador põe 2500 Elo e o título XGM", restored.profile.rating === 2500 && restored.profile.title?.abbr === "XGM" && restored.profile.title?.founder === true, `Elo=${restored.profile.rating}`);
 
   const q1 = await post("/api/queue", { timeControl: "5+0" }, t1);
   check("jogador 1 entra na fila", q1.status === "queued");
@@ -153,27 +157,27 @@ try {
   const recentDraw = lbDraw.myRecent.find((x) => x.id === acc.gameId);
   check("partidas recentes mostram o delta do empate (desafiante é brancas)", recentDraw?.myColor === "w" && recentDraw?.delta === drawRes.game.whiteDelta, `delta=${recentDraw?.delta}`);
 
-  // K da FIDE de ponta a ponta: fundador 2500 (jogador novo, K=40) x 1200 novo.
+  // K da FIDE de ponta a ponta: 2500 (restaurado, jogador novo, K=40) x 1200 novo.
+  // Sem piso de fundador: quem perde, perde Elo de verdade.
   const forte = await post("/api/register", { username: "KaiqueForte" + tag, password: "senha123" });
   const tForte = forte.token;
-  check("fundador forte começa com 2500 Elo", forte.profile.rating === 2500);
+  check("conta nova KaiqueForte começa como jogador normal (1200 Elo)", forte.profile.rating === 1200 && !forte.profile.title);
+  const forteRestored = await post("/api/founder/restore", {}, tForte);
+  check("restaurar fundador põe o forte com 2500 Elo e XGM", forteRestored.profile.rating === 2500 && forteRestored.profile.title?.abbr === "XGM");
   const fraco = await post("/api/register", { username: "Fraco" + tag, password: "senha123" });
   const tFraco = fraco.token;
   const chF1 = await post("/api/challenge", { username: "Fraco" + tag, timeControl: "3+2", variant: "padrao" }, tForte);
   const accF1 = await post("/api/challenge/respond", { challengeId: chF1.challenge.id, accept: true }, tFraco);
   const resF1 = await post("/api/resign", { gameId: accF1.gameId }, tForte);
-  check("1200 novo vence 2500: fraco ganha +40 e o forte fica no piso de 2500", resF1.game.blackDelta === 40 && resF1.game.whiteDelta === 0, `whiteDelta=${resF1.game.whiteDelta} blackDelta=${resF1.game.blackDelta}`);
+  check("1200 novo vence 2500: fraco ganha +40 e o forte perde 40 (sem piso de fundador)", resF1.game.blackDelta === eloDelta(1200, 2500, 40) && resF1.game.whiteDelta === eloLoss(2500, 1200, 40), `whiteDelta=${resF1.game.whiteDelta} blackDelta=${resF1.game.blackDelta}`);
   const lbF1 = await api("/api/lobby", { token: tFraco });
-  check("fraco sobe para 1240 e fundador continua com 2500", lbF1.leaderboard.find((p) => p.name === "Fraco" + tag)?.rating === 1240 && lbF1.leaderboard.find((p) => p.name === "KaiqueForte" + tag)?.rating === 2500);
+  check("fraco sobe para 1240 e o forte cai para 2460", lbF1.leaderboard.find((p) => p.name === "Fraco" + tag)?.rating === 1240 && lbF1.leaderboard.find((p) => p.name === "KaiqueForte" + tag)?.rating === 2460);
   const chF2 = await post("/api/challenge", { username: "Fraco" + tag, timeControl: "3+2", variant: "padrao" }, tForte);
   const accF2 = await post("/api/challenge/respond", { challengeId: chF2.challenge.id, accept: true }, tFraco);
-  const resF2 = await post("/api/resign", { gameId: accF2.gameId }, tFraco);
-  check("2500 vence 1200: forte ganha só +1 e o fraco perde só -1", resF2.game.whiteDelta === 1 && resF2.game.blackDelta === -1, `whiteDelta=${resF2.game.whiteDelta} blackDelta=${resF2.game.blackDelta}`);
-  const chF3 = await post("/api/challenge", { username: "Fraco" + tag, timeControl: "3+2", variant: "padrao" }, tForte);
-  const accF3 = await post("/api/challenge/respond", { challengeId: chF3.challenge.id, accept: true }, tFraco);
-  await post("/api/draw-offer", { gameId: accF3.gameId }, tForte);
-  const drawF3 = await post("/api/draw-respond", { gameId: accF3.gameId, accept: true }, tFraco);
-  check("empate 2500 x 1200: fraco ganha +20 e o forte volta ao piso de 2500", drawF3.game.blackDelta === 20 && drawF3.game.whiteDelta === -1 && drawF3.game.status === "finished", `whiteDelta=${drawF3.game.whiteDelta} blackDelta=${drawF3.game.blackDelta}`);
+  await post("/api/draw-offer", { gameId: accF2.gameId }, tForte);
+  const drawF2 = await post("/api/draw-respond", { gameId: accF2.gameId, accept: true }, tFraco);
+  const ddF2 = eloDrawDelta(2460, 1240, 40, 40);
+  check("empate 2460 x 1240: o forte perde Elo e o fraco ganha (K=40 dos dois)", drawF2.game.whiteDelta === ddF2.da && drawF2.game.blackDelta === ddF2.db && drawF2.game.status === "finished", `whiteDelta=${drawF2.game.whiteDelta} blackDelta=${drawF2.game.blackDelta}`);
 
   // Sem relógio (tempo livre): fila, desafio e torneio aceitam "none",
   // a partida nasce sem relógio e nenhum lance sofre bandeira de tempo.
@@ -227,6 +231,8 @@ try {
   const sw = await fetch(BASE + "/sw.js").then((r) => r.text());
   check("service worker: cache v2 e index.html network-first (nunca serve versão velha)", sw.includes("xeque-global-v2") && sw.includes("network-first") && sw.includes('url.pathname === "/index.html"'));
   check("tela de login: sem card de Doações (só aviso do plano gratuito), aba 💚 Doações continua após o login", !home.includes("Ajuda a manter o Xeque Global no ar") && home.includes("plano gratuito") && home.includes("crie a conta novamente") && home.includes("doacoes") && home.includes("Copiar chave Pix") && home.includes("Valores sugeridos"));
+  const authSrc = home.slice(home.indexOf("function renderAuth"), home.indexOf("async function loadTraining"));
+  check("tela de login: sem perfil do criador com descrições — só o nome Xeque Global", home.includes("<h1>♞ Xeque Global</h1>") && authSrc.includes("Entrar no Xeque Global") && !/criador|fundador|criado por|responsável|biografia|conquista|GM_Kaique|2500/i.test(authSrc));
   check("partida criada na fila usa o ritmo escolhido (Blitz 5+0)", g.timeControl === "5+0");
   check("fim da partida: a página mostra 'Você ganhou/perdeu +N Elo' com Elo antes → depois e o delta nas recentes", home.includes("Você ganhou +") && home.includes("Você perdeu") && home.includes("whiteDelta") && home.includes("Elo ${before} → ${after}") && home.includes("g.delta") && home.includes("' Elo'"));
   const q31 = await post("/api/queue", { timeControl: "3+2" }, t1);

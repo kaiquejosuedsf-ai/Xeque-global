@@ -2,10 +2,10 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 90/90 testes passaram
+## Resultado: 92/92 testes passaram
 
 - Saúde da API, registro de 2 jogadores, login com senha errada recusado.
-- Fundador "Kaique" começa com 2500 Elo e título XGM.
+- Conta nova "Kaique" é jogador normal: começa com 1200 Elo, sem título; o botão "Restaurar fundador" no Perfil volta a pôr 2500 Elo e o título XGM (outra conta não consegue restaurar).
 - Fila + matchmaking: 2 jogadores casam uma partida 5+0.
 - Lances e2-e4 e e7-e5 aceitos; lance ilegal recusado.
 - Desistência encerra a partida; Elo atualizado (vencedor 1216, perdedor 1184).

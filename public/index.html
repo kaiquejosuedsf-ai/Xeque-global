@@ -139,7 +139,7 @@ function render(){
   if(lobby){
     if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
     if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.delta==null?'':(g.delta>0?'+'+g.delta:g.delta)+' Elo'}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
-    if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500. Kaique, fundador, tem 2500 de Elo.</p></div>`;
+    if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500.</p></div>`;
   }
   app.innerHTML=h; bindTabs(); bindEyes();
   const tcSel=$('#tcSel'); if(tcSel) tcSel.onchange=(e)=>{selTc=e.target.value;saveSel('tc',selTc);};
@@ -165,7 +165,7 @@ function renderAuth(app){
   } else {
     h+=`<input id="u" placeholder="Nome de usuário" maxlength="24">${authMode==='register'?'<input id="ct" placeholder="País (ex.: Brasil)">':''}<span class="pw"><input type="password" id="pw" placeholder="Senha">${eyeBtn('pw')}</span><button id="doAuth">${authMode==='login'?'Entrar':'Criar conta'}</button>`;
   }
-  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p><p class="muted">⚠️ No plano gratuito, as contas podem ser apagadas quando o site atualiza. Se o login disser que a conta não existe, crie a conta novamente com o mesmo nome — o fundador Kaique volta com 2500 de Elo.</p></div>`;
+  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p><p class="muted">⚠️ No plano gratuito, as contas podem ser apagadas quando o site atualiza. Se o login disser que a conta não existe, crie a conta novamente com o mesmo nome. Conta nova começa com 1200 de Elo, como todo jogador.</p></div>`;
   app.innerHTML=h; bindEyes();
   document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>{authMode=b.dataset.auth;authMsg='';render();});
   $('#doAuth').onclick=async()=>{
@@ -267,11 +267,14 @@ function renderMigrate(app,h){
   $('#mlink').onclick=async()=>{try{const r=await post('/api/migrate/link',{platform:$('#mpl').value,username:$('#muser').value});$('#mout').innerHTML=`<span class="ok">Conta vinculada! ${r.personalPuzzles} problemas personalizados criados no Treino.</span>`;}catch(e){$('#mout').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
 }
 function renderProfile(app,h){
+  const isFounderName = (profile.name||'').toLowerCase().replace(/_/g,'').includes('kaique');
   h+=`<div class="card"><h2>👤 ${esc(profile.name)}</h2><p>Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D · ${esc(profile.country||'')}</p>
+  ${isFounderName && !profile.title?.founder ? `<h3>Fundador</h3><p class="muted">Você joga como jogador normal. Quando quiser, volte com o título e os 2500 de Elo.</p><button id="restoreFounder">Restaurar fundador (2500 Elo · XGM)</button><span id="fmsg"></span>` : ''}
   <h3>Trocar senha</h3><span class="pw"><input type="password" id="curpw" placeholder="Senha atual">${eyeBtn('curpw')}</span><span class="pw"><input type="password" id="newpw" placeholder="Nova senha">${eyeBtn('newpw')}</span><button id="chgPw">Trocar senha</button><span id="pwmsg"></span>
   <h3>Código de recuperação</h3><p class="muted">Gere um código de uso único e guarde num lugar seguro. É ele que permite criar uma nova senha se você esquecer a atual.</p><button id="genCode">Gerar código de recuperação</button><p id="codemsg"></p>
   <div class="row"><button class="sec" id="logoutBtn">Sair da conta</button></div></div>`;
   app.innerHTML=h; bindTabs(); bindEyes();
+  const rf=$('#restoreFounder'); if(rf) rf.onclick=async()=>{try{const r=await post('/api/founder/restore',{});profile=r.profile;$('#fmsg').innerHTML='<span class="ok">Fundador restaurado: 2500 Elo · XGM!</span>';render();refreshLobby();}catch(e){const m=$('#fmsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#chgPw').onclick=async()=>{try{const r=await post('/api/change-password',{currentPassword:$('#curpw').value,newPassword:$('#newpw').value});token=r.token;localStorage.setItem('xg-token',token);$('#pwmsg').innerHTML='<span class="ok">Senha trocada!</span>';}catch(e){$('#pwmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#genCode').onclick=async()=>{try{const r=await post('/api/recovery-code',{});$('#codemsg').innerHTML=`<b>Código: ${r.code}</b> — ${esc(r.warning)}`;}catch(e){$('#codemsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#logoutBtn').onclick=async()=>{await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';render();};

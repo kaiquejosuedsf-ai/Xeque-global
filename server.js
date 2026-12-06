@@ -44,14 +44,19 @@ const FOUNDER_RATING = 2500;
 const DONATION_PIX_KEY = "a5db68b3-5472-4f6c-911a-3bda8db37e41";
 const DONATION_AMOUNTS = [2, 5, 10, 25];
 const isFounderName = (n) => String(n ?? "").trim().toLowerCase().replace(/_/g, "").includes("kaique");
-function titleFor(rating, name) {
-  // "Honorário" foi removido dos títulos visíveis a pedido do Kaique (2026-12-06).
-  if (isFounderName(name)) return { abbr: "XGM", name: "Xeque Grande Mestre", min: 2500, label: "★ XGM", founder: true };
+// Título só pelo Elo (XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500).
+// O fundador não ganha título automático: só tem XGM quem tem 2500 de Elo,
+// e a estrela "★ XGM" só aparece para quem restaurou o estatuto de fundador.
+function titleFor(rating, name, founder = false) {
   const t = HONOR_TITLES.find((x) => rating >= x.min);
-  return t ? { abbr: t.abbr, name: t.name, min: t.min, label: t.abbr, founder: false } : null;
+  if (!t) return null;
+  const isFounder = founder && t.abbr === "XGM";
+  return { abbr: t.abbr, name: t.name, min: t.min, label: isFounder ? "★ XGM" : t.abbr, founder: isFounder };
 }
-function ensureFounderRating(p) {
-  if (p && isFounderName(p.name) && p.rating < FOUNDER_RATING) { p.rating = FOUNDER_RATING; p.updatedAt = Date.now(); return true; }
+// Restauração manual e explícita do fundador (botão no Perfil): só é
+// chamada pelo endpoint POST /api/founder/restore, nunca automaticamente.
+function restoreFounder(p) {
+  if (p && isFounderName(p.name)) { p.rating = FOUNDER_RATING; p.founder = true; p.updatedAt = Date.now(); return true; }
   return false;
 }
 
@@ -235,9 +240,8 @@ function applyResult(game, result, reason, clocks) {
     loser.rating = Math.max(100, loser.rating + eloLoss(loserBefore, winnerBefore, kLoser)); loser.losses++;
   }
   white.updatedAt = now; black.updatedAt = now;
-  ensureFounderRating(white); ensureFounderRating(black);
-  // Delta real aplicado (depois do piso de 100 e do piso do fundador):
-  // branco e preto somam o que de facto ganharam/perderam.
+  // Delta real aplicado (depois do piso de 100): branco e preto somam o que
+  // de facto ganharam/perderam. Não há piso de fundador: quem perdeu, perde.
   game.whiteDelta = white.rating - whiteBefore; game.blackDelta = black.rating - blackBefore;
   if (game.tournamentId) updateTournamentAfterGame(game);
   return game;
@@ -299,7 +303,7 @@ function toGameState(gameIn, me) {
   const white = playerById(game.whiteId), black = playerById(game.blackId);
   const clocks = liveClocks(game, Date.now());
   const myColor = me ? (me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null) : null;
-  const pub = (p, fallback) => p ? { id: p.id, name: p.name, country: p.country, rating: p.rating, title: titleFor(p.rating, p.name) } : { id: 0, name: fallback, country: "", rating: 1200, title: null };
+  const pub = (p, fallback) => p ? { id: p.id, name: p.name, country: p.country, rating: p.rating, title: titleFor(p.rating, p.name, p.founder) } : { id: 0, name: fallback, country: "", rating: 1200, title: null };
   let chess; try { chess = new Chess(game.fen); } catch { chess = new Chess(); }
   return {
     id: game.id, fen: game.fen, moves: parseMoves(game.moves), status: game.status,
@@ -316,7 +320,7 @@ function toGameState(gameIn, me) {
     createdAt: new Date(game.createdAt).toISOString(),
   };
 }
-const pubPlayer = (p) => ({ id: p.id, name: p.name, country: p.country, rating: p.rating, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name) });
+const pubPlayer = (p) => ({ id: p.id, name: p.name, country: p.country, rating: p.rating, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name, p.founder) });
 
 // ---------- Treino ----------
 const PUZZLES = [
@@ -524,7 +528,7 @@ function toBotState(bg, me) {
   const chess = new Chess(bg.fen);
   const clocks = bg.timeControl === "none" ? { whiteMs: null, blackMs: null } : liveClocks(bg, Date.now());
   const botName = `Computador (${BOT_LEVELS[bg.level]?.label || "Médio"})`;
-  const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: me?.rating ?? 1200, title: me ? titleFor(me.rating, me.name) : null };
+  const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: me?.rating ?? 1200, title: me ? titleFor(me.rating, me.name, me.founder) : null };
   const bot = { id: 0, name: botName, country: "", rating: 1200, title: null };
   return {
     id: bg.id, kind: "bot", fen: bg.fen, moves: parseMoves(bg.moves), status: bg.status,
@@ -589,7 +593,10 @@ const routes = {
     if (playerByName(name)) err("Esse nome já está em uso.");
     const { salt, hash } = hashPassword(pw);
     const now = Date.now();
-    const p = { id: db.nextPlayerId++, viewerKey: `guest:${body.guestId || "g-" + newToken().slice(0, 12)}`, name, country: String(body.country || "").slice(0, 56), rating: isFounderName(name) ? FOUNDER_RATING : 1200, wins: 0, losses: 0, draws: 0, passwordSalt: salt, passwordHash: hash, createdAt: now, updatedAt: now };
+    // Conta nova começa como jogador normal: 1200 Elo, sem título, igual a
+    // qualquer jogador — mesmo com nome de fundador. O fundador só volta a
+    // ter 2500 Elo e XGM pelo botão "Restaurar fundador" no Perfil.
+    const p = { id: db.nextPlayerId++, viewerKey: `guest:${body.guestId || "g-" + newToken().slice(0, 12)}`, name, country: String(body.country || "").slice(0, 56), rating: 1200, founder: false, wins: 0, losses: 0, draws: 0, passwordSalt: salt, passwordHash: hash, createdAt: now, updatedAt: now };
     db.players.push(p);
     const token = newToken(); db.sessions[token] = p.id; save();
     return { profile: pubPlayer(p), token };
@@ -603,7 +610,6 @@ const routes = {
     if (!p) err("Essa conta não existe neste servidor — crie a conta novamente.", 404);
     if (!p.passwordHash) err("Essa conta não tem senha. Crie a conta novamente.", 401);
     if (!verifyPassword(String(body.password || ""), p)) err("Usuário ou senha incorretos.", 401);
-    ensureFounderRating(p);
     const token = newToken(); db.sessions[token] = p.id; save();
     return { profile: pubPlayer(p), token };
   },
@@ -661,8 +667,16 @@ const routes = {
   },
   "GET /api/profile": ({ q, headers }) => {
     const p = authPlayer({ q, headers });
-    if (p && ensureFounderRating(p)) save();
     return { profile: p ? pubPlayer(p) : null };
+  },
+  // Restaurar fundador (manual, só a própria conta logada com nome de
+  // fundador): volta a ter 2500 Elo e o título XGM. Sem este botão, a conta
+  // continua como jogador normal.
+  "POST /api/founder/restore": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    if (!restoreFounder(me)) err("Só a conta do fundador pode restaurar o título e os 2500 de Elo.", 403);
+    save();
+    return { profile: pubPlayer(me) };
   },
   "POST /api/profile": async ({ body }) => {
     // Compatibilidade com o perfil antigo por guestId (sem senha).
@@ -671,9 +685,9 @@ const routes = {
     if (!name || name.trim().length < 2 || name.trim().length > 24) err("Escolha um nome com 2 a 24 caracteres.");
     let p = playerByGuest(guestId);
     const now = Date.now();
-    if (p) { p.name = name.trim(); p.country = String(country).slice(0, 56); p.updatedAt = now; ensureFounderRating(p); }
+    if (p) { p.name = name.trim(); p.country = String(country).slice(0, 56); p.updatedAt = now; }
     else {
-      p = { id: db.nextPlayerId++, viewerKey: `guest:${guestId}`, name: name.trim(), country: String(country).slice(0, 56), rating: isFounderName(name.trim()) ? FOUNDER_RATING : 1200, wins: 0, losses: 0, draws: 0, createdAt: now, updatedAt: now };
+      p = { id: db.nextPlayerId++, viewerKey: `guest:${guestId}`, name: name.trim(), country: String(country).slice(0, 56), rating: 1200, founder: false, wins: 0, losses: 0, draws: 0, createdAt: now, updatedAt: now };
       db.players.push(p);
     }
     save();
@@ -681,9 +695,6 @@ const routes = {
   },
   "GET /api/lobby": ({ q, headers }) => {
     const me = authPlayer({ q, headers });
-    let changed = false;
-    for (const p of db.players) if (ensureFounderRating(p)) changed = true;
-    if (changed) save();
     const now = Date.now();
     db.queue = db.queue.filter((e) => now - e.createdAt < 10 * 60_000);
     let myStatus = "none", myGameId = null, myTimeControl = null;
