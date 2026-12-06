@@ -232,7 +232,8 @@ try {
   check("service worker: cache v2 e index.html network-first (nunca serve versão velha)", sw.includes("xeque-global-v2") && sw.includes("network-first") && sw.includes('url.pathname === "/index.html"'));
   check("tela de login: sem card de Doações (só aviso do plano gratuito), aba 💚 Doações continua após o login", !home.includes("Ajuda a manter o Xeque Global no ar") && home.includes("plano gratuito") && home.includes("crie a conta novamente") && home.includes("doacoes") && home.includes("Copiar chave Pix") && home.includes("Valores sugeridos"));
   const authSrc = home.slice(home.indexOf("function renderAuth"), home.indexOf("async function loadTraining"));
-  check("tela de login: sem perfil do criador com descrições — só o nome Xeque Global", home.includes("<h1>♞ Xeque Global</h1>") && authSrc.includes("Entrar no Xeque Global") && !/criador|fundador|criado por|responsável|biografia|conquista|GM_Kaique|2500/i.test(authSrc));
+  const authSemFundador = authSrc.replace("Fundador: Kaique Josué Souza Ferreira", "");
+  check("tela de login: só a linha do fundador, sem descrições — sem Elo, título ou biografia", home.includes("<h1>♞ Xeque Global</h1>") && authSrc.includes("Fundador: Kaique Josué Souza Ferreira") && !/criador|fundador|criado por|responsável|biografia|conquista|GM_Kaique|2500|volta com/i.test(authSemFundador));
   check("partida criada na fila usa o ritmo escolhido (Blitz 5+0)", g.timeControl === "5+0");
   check("fim da partida: a página mostra 'Você ganhou/perdeu +N Elo' com Elo antes → depois e o delta nas recentes", home.includes("Você ganhou +") && home.includes("Você perdeu") && home.includes("whiteDelta") && home.includes("Elo ${before} → ${after}") && home.includes("g.delta") && home.includes("' Elo'"));
   const q31 = await post("/api/queue", { timeControl: "3+2" }, t1);

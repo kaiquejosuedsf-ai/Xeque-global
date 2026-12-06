@@ -165,7 +165,7 @@ function renderAuth(app){
   } else {
     h+=`<input id="u" placeholder="Nome de usuário" maxlength="24">${authMode==='register'?'<input id="ct" placeholder="País (ex.: Brasil)">':''}<span class="pw"><input type="password" id="pw" placeholder="Senha">${eyeBtn('pw')}</span><button id="doAuth">${authMode==='login'?'Entrar':'Criar conta'}</button>`;
   }
-  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p><p class="muted">⚠️ No plano gratuito, as contas podem ser apagadas quando o site atualiza. Se o login disser que a conta não existe, crie a conta novamente com o mesmo nome. Conta nova começa com 1200 de Elo, como todo jogador.</p></div>`;
+  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p><p class="muted">⚠️ No plano gratuito, as contas podem ser apagadas quando o site atualiza. Se o login disser que a conta não existe, crie a conta novamente com o mesmo nome. Conta nova começa com 1200 de Elo, como todo jogador.</p><p class="muted">Fundador: Kaique Josué Souza Ferreira</p></div>`;
   app.innerHTML=h; bindEyes();
   document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>{authMode=b.dataset.auth;authMsg='';render();});
   $('#doAuth').onclick=async()=>{
