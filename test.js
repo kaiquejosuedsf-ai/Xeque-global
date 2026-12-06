@@ -2,6 +2,9 @@
 // estar rodando em outra aba com `npm start`, ou use PORT=3000).
 // Cobre: saúde, registro/login, fila + partida entre 2 jogadores, lances,
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
+// A fórmula do Elo é importada do servidor (o listen só roda como programa
+// principal, por isso importar aqui não sobe outro servidor).
+import { eloDelta, eloDrawDelta, eloK, eloLoss } from "./server.js";
 const BASE = process.env.BASE || "http://localhost:3000";
 const results = [];
 function check(name, ok, detail = "") { results.push({ name, ok, detail }); console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? " — " + detail : ""}`); }
@@ -18,6 +21,21 @@ let t1, t2, gameId;
 try {
   const h = await api("/api/health");
   check("saúde /api/health", h.ok === true, `jogadores=${h.players}`);
+
+  // Matemática do Elo — K da FIDE por jogador: K=40 para jogador novo (menos
+  // de 30 partidas), depois K=20 com Elo < 2400 e K=10 com Elo >= 2400.
+  // Cada lado usa o seu K, por isso ganho e perda não precisam ser iguais.
+  check("Elo K: jogador novo tem K=40 até 30 partidas", eloK(1200, 0) === 40 && eloK(1200, 29) === 40 && eloK(2500, 29) === 40);
+  check("Elo K: depois de 30 partidas, K=20 com Elo < 2400 e K=10 com Elo >= 2400", eloK(1200, 30) === 20 && eloK(2399, 100) === 20 && eloK(2400, 100) === 10 && eloK(2500, 100) === 10);
+  check("Elo: jogador novo (K=40) vencendo um igual ganha +20", eloDelta(1500, 1500, 40) === 20);
+  check("Elo: jogador de 2500 (K=10) vencendo um igual ganha +5", eloDelta(2500, 2500, 10) === 5);
+  check("Elo: 2500 (K=10) vence 1200 = +1 (quase nada, era o esperado)", eloDelta(2500, 1200, 10) === 1, `+${eloDelta(2500, 1200, 10)}`);
+  check("Elo: 1200 novo (K=40) vence 2500 = +40 para o fraco", eloDelta(1200, 2500, 40) === 40, `+${eloDelta(1200, 2500, 40)}`);
+  check("Elo: 2500 (K=10) perdendo para 1200 perde no máximo 10", eloLoss(2500, 1200, 10) === -10);
+  check("Elo: 1800 (K=20) vence 1600 = +5; 1600 (K=20) vence 1800 = +15", eloDelta(1800, 1600, 20) === 5 && eloDelta(1600, 1800, 20) === 15, `+${eloDelta(1800, 1600, 20)} / +${eloDelta(1600, 1800, 20)}`);
+  const ddForte = eloDrawDelta(2500, 1200, 10, 40), ddFraco = eloDrawDelta(1200, 2500, 40, 10);
+  check("Elo: empate 2500 (K=10) x 1200 (K=40) — o forte perde 5 e o fraco ganha 20", ddForte.da === -5 && ddForte.db === 20 && ddFraco.da === 20 && ddFraco.db === -5, `forte ${ddForte.da} / fraco ${ddForte.db}`);
+  check("Elo: empate entre iguais não muda nada", eloDrawDelta(1500, 1500, 40, 40).da === 0 && eloDrawDelta(1500, 1500, 40, 40).db === 0);
 
   const r1 = await post("/api/register", { username: u1, password: "senha123", country: "Brasil" });
   t1 = r1.token; check("registro jogador 1", r1.profile.name === u1 && r1.profile.rating === 1200);
@@ -50,6 +68,19 @@ try {
   const lobby = await api("/api/lobby", { token: t1 });
   const elo1 = lobby.leaderboard.find((p) => p.name === u1)?.rating;
   check("Elo atualizado no ranking após a partida (vencedor sobe, perdedor desce)", elo1 !== 1200, `Elo ${u1}=${elo1} (quem desistiu perde Elo)`);
+  // Delta de Elo guardado na partida: dois jogadores novos (K=40) com 1200,
+  // vencedor +20, perdedor -20.
+  check("fim da partida guarda o delta de Elo e o Elo de antes (vencedor +20, perdedor -20)", res.game.whiteDelta === 20 && res.game.blackDelta === -20 && res.game.whiteEloBefore === 1200 && res.game.blackEloBefore === 1200, `whiteDelta=${res.game.whiteDelta} blackDelta=${res.game.blackDelta}`);
+  const lbWhite = lobby.leaderboard.find((p) => p.id === res.game.white.id);
+  const lbBlack = lobby.leaderboard.find((p) => p.id === res.game.black.id);
+  check("vitória soma 1 vitória ao vencedor e 1 derrota ao perdedor no ranking", lbWhite?.wins === 1 && lbWhite?.rating === 1220 && lbBlack?.losses === 1 && lbBlack?.rating === 1180, `brancas ${lbWhite?.rating} ${lbWhite?.wins}V · pretas ${lbBlack?.rating} ${lbBlack?.losses}D`);
+  const recent1 = lobby.myRecent.find((x) => x.id === gameId);
+  check("partidas recentes mostram o delta de Elo da partida", recent1?.delta === (recent1?.myColor === "w" ? 20 : -20) && recent1?.eloBefore === 1200 && recent1?.eloAfter === 1200 + recent1.delta, `delta=${recent1?.delta} Elo ${recent1?.eloBefore} → ${recent1?.eloAfter}`);
+  const eloBeforeDouble = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;
+  const resignAgain = await post("/api/resign", { gameId }, blackToken).then(() => false).catch(() => true);
+  const drawAgain = await post("/api/draw-respond", { gameId, accept: true }, whiteToken).then(() => false).catch(() => true);
+  const eloAfterDouble = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;
+  check("Elo não é aplicado duas vezes: desistir/aceitar empate de novo numa partida terminada é recusado e o Elo não muda", resignAgain && drawAgain && eloBeforeDouble === eloAfterDouble, `Elo ${eloBeforeDouble} → ${eloAfterDouble}`);
 
   // Desafio direto (convite por nome de usuário)
   const noUser = await post("/api/challenge", { username: "Ninguem" + tag, timeControl: "3+2" }, t1).then(() => false).catch(() => true);
@@ -72,7 +103,39 @@ try {
   check("aceitar o desafio cria a partida", !!acc.gameId);
   const cg = (await api(`/api/game?id=${acc.gameId}`, { token: t1 })).game;
   check("quem desafia joga de brancas", cg.white.id === r1.profile.id && cg.status === "active");
-  await post("/api/resign", { gameId: acc.gameId }, t1);
+  // Empate por acordo na partida do desafio: draws++ para os dois e delta guardado.
+  await post("/api/draw-offer", { gameId: acc.gameId }, t1);
+  const drawRes = await post("/api/draw-respond", { gameId: acc.gameId, accept: true }, t2);
+  check("empate por acordo encerra a partida", drawRes.game.status === "finished" && drawRes.game.result === "1/2-1/2");
+  check("empate guarda o delta de Elo dos dois lados", drawRes.game.whiteDelta != null && drawRes.game.blackDelta != null && Math.abs(drawRes.game.whiteDelta + drawRes.game.blackDelta) <= 1, `whiteDelta=${drawRes.game.whiteDelta} blackDelta=${drawRes.game.blackDelta}`);
+  const lbDraw = await api("/api/lobby", { token: t1 });
+  check("empate soma 1 empate aos dois jogadores no ranking", lbDraw.leaderboard.find((p) => p.name === u1)?.draws === 1 && lbDraw.leaderboard.find((p) => p.name === u2)?.draws === 1);
+  const me1 = await api("/api/me", { token: t1 });
+  check("perfil mostra vitórias, empates, derrotas e Elo (1V ou 1D + 1E após vitória/derrota e empate)", me1.profile.draws === 1 && (me1.profile.wins + me1.profile.losses) === 1 && me1.profile.rating !== 1200, `${me1.profile.wins}V ${me1.profile.draws}E ${me1.profile.losses}D · Elo ${me1.profile.rating}`);
+  const recentDraw = lbDraw.myRecent.find((x) => x.id === acc.gameId);
+  check("partidas recentes mostram o delta do empate (desafiante é brancas)", recentDraw?.myColor === "w" && recentDraw?.delta === drawRes.game.whiteDelta, `delta=${recentDraw?.delta}`);
+
+  // K da FIDE de ponta a ponta: fundador 2500 (jogador novo, K=40) x 1200 novo.
+  const forte = await post("/api/register", { username: "KaiqueForte" + tag, password: "senha123" });
+  const tForte = forte.token;
+  check("fundador forte começa com 2500 Elo", forte.profile.rating === 2500);
+  const fraco = await post("/api/register", { username: "Fraco" + tag, password: "senha123" });
+  const tFraco = fraco.token;
+  const chF1 = await post("/api/challenge", { username: "Fraco" + tag, timeControl: "3+2", variant: "padrao" }, tForte);
+  const accF1 = await post("/api/challenge/respond", { challengeId: chF1.challenge.id, accept: true }, tFraco);
+  const resF1 = await post("/api/resign", { gameId: accF1.gameId }, tForte);
+  check("1200 novo vence 2500: fraco ganha +40 e o forte fica no piso de 2500", resF1.game.blackDelta === 40 && resF1.game.whiteDelta === 0, `whiteDelta=${resF1.game.whiteDelta} blackDelta=${resF1.game.blackDelta}`);
+  const lbF1 = await api("/api/lobby", { token: tFraco });
+  check("fraco sobe para 1240 e fundador continua com 2500", lbF1.leaderboard.find((p) => p.name === "Fraco" + tag)?.rating === 1240 && lbF1.leaderboard.find((p) => p.name === "KaiqueForte" + tag)?.rating === 2500);
+  const chF2 = await post("/api/challenge", { username: "Fraco" + tag, timeControl: "3+2", variant: "padrao" }, tForte);
+  const accF2 = await post("/api/challenge/respond", { challengeId: chF2.challenge.id, accept: true }, tFraco);
+  const resF2 = await post("/api/resign", { gameId: accF2.gameId }, tFraco);
+  check("2500 vence 1200: forte ganha só +1 e o fraco perde só -1", resF2.game.whiteDelta === 1 && resF2.game.blackDelta === -1, `whiteDelta=${resF2.game.whiteDelta} blackDelta=${resF2.game.blackDelta}`);
+  const chF3 = await post("/api/challenge", { username: "Fraco" + tag, timeControl: "3+2", variant: "padrao" }, tForte);
+  const accF3 = await post("/api/challenge/respond", { challengeId: chF3.challenge.id, accept: true }, tFraco);
+  await post("/api/draw-offer", { gameId: accF3.gameId }, tForte);
+  const drawF3 = await post("/api/draw-respond", { gameId: accF3.gameId, accept: true }, tFraco);
+  check("empate 2500 x 1200: fraco ganha +20 e o forte volta ao piso de 2500", drawF3.game.blackDelta === 20 && drawF3.game.whiteDelta === -1 && drawF3.game.status === "finished", `whiteDelta=${drawF3.game.whiteDelta} blackDelta=${drawF3.game.blackDelta}`);
 
   // Sem relógio (tempo livre): fila, desafio e torneio aceitam "none",
   // a partida nasce sem relógio e nenhum lance sofre bandeira de tempo.
@@ -127,6 +190,7 @@ try {
   check("service worker: cache v2 e index.html network-first (nunca serve versão velha)", sw.includes("xeque-global-v2") && sw.includes("network-first") && sw.includes('url.pathname === "/index.html"'));
   check("tela de login: mostra Doações com Pix e aviso do plano gratuito, sem precisar entrar", home.includes("Copiar chave Pix") && home.includes("plano gratuito") && home.includes("crie a conta novamente"));
   check("partida criada na fila usa o ritmo escolhido (Blitz 5+0)", g.timeControl === "5+0");
+  check("fim da partida: a página mostra 'Você ganhou/perdeu +N Elo' com Elo antes → depois e o delta nas recentes", home.includes("Você ganhou +") && home.includes("Você perdeu") && home.includes("whiteDelta") && home.includes("Elo ${before} → ${after}") && home.includes("g.delta") && home.includes("' Elo'"));
   const q31 = await post("/api/queue", { timeControl: "3+2" }, t1);
   check("jogador 1 entra na fila Blitz 3+2", q31.status === "queued");
   const q32 = await post("/api/queue", { timeControl: "3+2" }, t2);

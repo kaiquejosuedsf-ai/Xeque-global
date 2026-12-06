@@ -74,7 +74,7 @@ const tcLabel=k=>k==='none'?'Sem relógio':(lobby?.timeControls||[]).find(t=>t.k
 // verdade (lance novo, fim de partida, oferta...). O relógio é atualizado
 // sozinho, por texto, sem reconstruir o tabuleiro.
 let lastGameSig='', lobbySig='';
-function gameSig(g){return [g.fen,g.moves.join(','),g.status,g.result||'',g.endReason||'',g.drawOfferBy??'',g.rematchOfferBy??'',g.rematchGameId??'',JSON.stringify(g.pockets||{})].join('|');}
+function gameSig(g){return [g.fen,g.moves.join(','),g.status,g.result||'',g.endReason||'',g.drawOfferBy??'',g.rematchOfferBy??'',g.rematchGameId??'',JSON.stringify(g.pockets||{}),g.whiteDelta??'',g.blackDelta??''].join('|');}
 function validateSelection(){
   if(!selected||selected.startsWith('drop:')||!game)return;
   const b=fenBoard(game.fen),r=8-(+selected[1]),c='abcdefgh'.indexOf(selected[0]);
@@ -139,7 +139,7 @@ function render(){
   h+=`<div class="card"><h2>🤖 Jogar contra o computador</h2><p class="muted">Treino — não vale Elo do ranking. O computador responde logo após o seu lance.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc"><option value="none" selected>Sem relógio</option>${(lobby?.timeControls||[]).filter(t=>t.key!=='none').map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
   if(lobby){
     if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
-    if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
+    if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.delta==null?'':(g.delta>0?'+'+g.delta:g.delta)+' Elo'}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
     if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500. Kaique, fundador, tem 2500 de Elo.</p></div>`;
   }
   app.innerHTML=h; bindTabs(); bindEyes();
@@ -293,10 +293,25 @@ function renderGame(app){
   const me=game.myColor;const myTurn=game.status==='active'&&me&&game.turn===me;
   const resultTxt=game.status==='finished'?(game.result==='1-0'?'Brancas venceram':game.result==='0-1'?'Pretas venceram':'Empate')+' ('+(game.endReason||'')+')':'';
   const isBot=game.kind==='bot';
+  // Fim da partida (só online, com Elo): quanto cada um ganhou/perdeu e o
+  // Elo antes e depois. Contra o computador não há Elo, por isso não mostra.
+  const sgn=(d)=>d>0?'+'+d:String(d);
+  let eloLine='';
+  if(game.status==='finished'&&!isBot&&game.whiteDelta!=null&&game.blackDelta!=null){
+    if(me){
+      const d=me==='w'?game.whiteDelta:game.blackDelta;
+      const before=me==='w'?game.whiteEloBefore:game.blackEloBefore;
+      const after=before!=null?before+d:null;
+      const txt=game.result==='1/2-1/2'?`Empate: ${sgn(d)} Elo`:d>0?`Você ganhou +${d} Elo`:d<0?`Você perdeu ${d} Elo`:`Você não ganhou nem perdeu Elo`;
+      eloLine=`<p><b>${txt}</b>${before!=null&&after!=null?` · Elo ${before} → ${after}`:''}</p>`;
+    } else {
+      eloLine=`<p><b>Elo — Brancas ${sgn(game.whiteDelta)} · Pretas ${sgn(game.blackDelta)}</b></p>`;
+    }
+  }
   let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
     <span class="clock ${game.turn==='b'&&game.status==='active'?'turn':''} ${c.blackMs<30000?'low':''}" id="clockB">♚ ${esc(game.black.name)} (${game.black.rating}) — ${fmt(c.blackMs)}</span>
     <span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}" id="clockW">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span></div>`}
-  <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>
+  <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${eloLine}
   <div class="board">`;
   for(let r=0;r<8;r++)for(let col=0;col<8;col++){
     const sq=sqName(r,col);const p=b[r][col];

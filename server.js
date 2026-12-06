@@ -110,27 +110,57 @@ function liveClocks(game, nowMs) {
   return turn === "w" ? { whiteMs: Math.max(0, game.whiteMs - elapsed), blackMs: game.blackMs }
     : { whiteMs: game.whiteMs, blackMs: Math.max(0, game.blackMs - elapsed) };
 }
-const eloDelta = (w, l) => Math.max(1, Math.round(32 * (1 - 1 / (1 + Math.pow(10, (l - w) / 400)))));
-function eloDrawDelta(a, b) {
-  const ea = 1 / (1 + Math.pow(10, (b - a) / 400));
-  return { da: Math.round(32 * (0.5 - ea)), db: Math.round(32 * (0.5 - (1 - ea))) };
+// Elo com K da FIDE por jogador: K=40 para jogador novo (menos de 30
+// partidas jogadas), depois K=20 com Elo < 2400 e K=10 com Elo >= 2400.
+// Cada lado usa o seu próprio K e o seu resultado esperado, por isso o ganho
+// de um não precisa ser igual à perda do outro (ex.: forte K=10 perdendo
+// para fraco K=40 perde 10, enquanto o fraco ganha 40).
+export function eloK(rating, gamesPlayed) {
+  if (gamesPlayed < 30) return 40;
+  return rating >= 2400 ? 10 : 20;
+}
+const eloExpected = (a, b) => 1 / (1 + Math.pow(10, (b - a) / 400));
+// O que o vencedor ganha com o K dele (no mínimo 1).
+export function eloDelta(winnerRating, loserRating, kWinner = 40) {
+  return Math.max(1, Math.round(kWinner * (1 - eloExpected(winnerRating, loserRating))));
+}
+// O que o perdedor perde com o K dele (número negativo, no mínimo -1).
+export function eloLoss(loserRating, winnerRating, kLoser = 40) {
+  return -Math.max(1, Math.round(kLoser * eloExpected(loserRating, winnerRating)));
+}
+export function eloDrawDelta(a, b, kA = 40, kB = 40) {
+  const ea = eloExpected(a, b);
+  return { da: Math.round(kA * (0.5 - ea)), db: Math.round(kB * (0.5 - (1 - ea))) };
 }
 function applyResult(game, result, reason, clocks) {
+  // O Elo de uma partida só é aplicado uma vez: se resign/draw/timeout
+  // forem chamados de novo depois do fim, nada é somado duas vezes.
+  if (game.status === "finished") return game;
   const now = Date.now();
   Object.assign(game, { status: "finished", result, endReason: reason, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs, drawOfferBy: null, updatedAt: now });
   const white = playerById(game.whiteId), black = playerById(game.blackId);
-  if (!white || !black) return;
+  if (!white || !black) return game;
+  const whiteBefore = white.rating, blackBefore = black.rating;
+  const kWhite = eloK(white.rating, white.wins + white.draws + white.losses);
+  const kBlack = eloK(black.rating, black.wins + black.draws + black.losses);
+  game.whiteEloBefore = whiteBefore; game.blackEloBefore = blackBefore;
   if (result === "1/2-1/2") {
-    const { da, db: d2 } = eloDrawDelta(white.rating, black.rating);
+    const { da, db: d2 } = eloDrawDelta(white.rating, black.rating, kWhite, kBlack);
     white.rating += da; white.draws++; black.rating += d2; black.draws++;
   } else {
     const winner = result === "1-0" ? white : black, loser = result === "1-0" ? black : white;
-    const delta = eloDelta(winner.rating, loser.rating);
-    winner.rating += delta; winner.wins++; loser.rating = Math.max(100, loser.rating - delta); loser.losses++;
+    const winnerBefore = result === "1-0" ? whiteBefore : blackBefore, loserBefore = result === "1-0" ? blackBefore : whiteBefore;
+    const kWinner = result === "1-0" ? kWhite : kBlack, kLoser = result === "1-0" ? kBlack : kWhite;
+    winner.rating += eloDelta(winnerBefore, loserBefore, kWinner); winner.wins++;
+    loser.rating = Math.max(100, loser.rating + eloLoss(loserBefore, winnerBefore, kLoser)); loser.losses++;
   }
   white.updatedAt = now; black.updatedAt = now;
   ensureFounderRating(white); ensureFounderRating(black);
+  // Delta real aplicado (depois do piso de 100 e do piso do fundador):
+  // branco e preto somam o que de facto ganharam/perderam.
+  game.whiteDelta = white.rating - whiteBefore; game.blackDelta = black.rating - blackBefore;
   if (game.tournamentId) updateTournamentAfterGame(game);
+  return game;
 }
 function settleTimeout(game) {
   if (game.status !== "active" || game.timeControl === "none") return game;
@@ -182,7 +212,7 @@ function newGame(whiteId, blackId, tcKey, opts = {}) {
   const tc = TIME_CONTROLS[tcKey] || TIME_CONTROLS["5+0"];
   const now = Date.now();
   const fen = opts.variant === "chess960" ? random960Fen() : new Chess().fen();
-  return { id: db.nextGameId++, whiteId, blackId, timeControl: tcKey, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, createdAt: now, updatedAt: now };
+  return { id: db.nextGameId++, whiteId, blackId, timeControl: tcKey, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, createdAt: now, updatedAt: now };
 }
 function toGameState(gameIn, me) {
   const game = settleTimeout(gameIn);
@@ -194,6 +224,8 @@ function toGameState(gameIn, me) {
   return {
     id: game.id, fen: game.fen, moves: parseMoves(game.moves), status: game.status,
     result: game.result, endReason: game.endReason, timeControl: game.timeControl, variant: game.variant || "padrao",
+    whiteDelta: game.whiteDelta ?? null, blackDelta: game.blackDelta ?? null,
+    whiteEloBefore: game.whiteEloBefore ?? null, blackEloBefore: game.blackEloBefore ?? null,
     incrementMs: game.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
     turn: chess.turn(), myColor, pockets: game.pockets || { white: [], black: [] },
     drawOfferForMe: game.drawOfferBy != null && me != null && game.drawOfferBy !== me.id,
@@ -590,7 +622,7 @@ const routes = {
       challenges: me ? challengesFor(me) : { incoming: [], outgoing: [] },
       timeControls: Object.entries(TIME_CONTROLS).map(([k, v]) => ({ key: k, label: v.label })),
       liveGames: live.map((g) => ({ id: g.id, whiteName: nameOf(g.whiteId), blackName: nameOf(g.blackId), timeControl: g.timeControl, variant: g.variant, moveCount: parseMoves(g.moves).length })),
-      myRecent: recent.map((g) => ({ id: g.id, opponentName: nameOf(g.whiteId === me.id ? g.blackId : g.whiteId), myColor: g.whiteId === me.id ? "w" : "b", result: g.result, endReason: g.endReason, timeControl: g.timeControl, finishedAt: new Date(g.updatedAt).toISOString() })),
+      myRecent: recent.map((g) => { const myColor = g.whiteId === me.id ? "w" : "b"; const delta = myColor === "w" ? g.whiteDelta : g.blackDelta; const before = myColor === "w" ? g.whiteEloBefore : g.blackEloBefore; return { id: g.id, opponentName: nameOf(g.whiteId === me.id ? g.blackId : g.whiteId), myColor, result: g.result, endReason: g.endReason, timeControl: g.timeControl, delta: delta ?? null, eloBefore: before ?? null, eloAfter: delta == null || before == null ? null : before + delta, finishedAt: new Date(g.updatedAt).toISOString() }; }),
       leaderboard: leaders.map(pubPlayer),
     };
   },
@@ -1021,4 +1053,6 @@ wss.on("connection", (ws) => {
   });
   ws.on("close", () => { if (ws._gameId && gameClients.has(ws._gameId)) gameClients.get(ws._gameId).delete(ws); });
 });
-server.listen(PORT, () => console.log(`Xeque Global (app) em http://localhost:${PORT}`));
+// Só escuta a porta quando o arquivo é o programa principal; ao importar
+// as funções de Elo nos testes, o servidor não sobe junto.
+if (process.argv[1] === fileURLToPath(import.meta.url)) server.listen(PORT, () => console.log(`Xeque Global (app) em http://localhost:${PORT}`));
