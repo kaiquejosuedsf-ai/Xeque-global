@@ -247,6 +247,28 @@ try {
   check("ranking salvo: após o xeque-mate, o disco tem o Elo novo e 1D/1V de cada lado", dMateW?.rating === mateW.rating + expLoss && dMateW?.losses === mateW.losses + 1 && dMateB?.rating === mateB.rating + expWin && dMateB?.wins === mateB.wins + 1, `disco ${u1}=${dMateW?.rating} ${dMateW?.losses}D · ${u2}=${dMateB?.rating} ${dMateB?.wins}V`);
   check("ranking salvo: após o xeque-mate, o disco tem o delta guardado na partida", dgMate?.status === "finished" && dgMate?.endReason === "checkmate" && dgMate?.whiteDelta === expLoss && dgMate?.blackDelta === expWin, `whiteDelta=${dgMate?.whiteDelta} blackDelta=${dgMate?.blackDelta}`);
 
+  // Xeque e xeque-mate no estado da partida: é a partir destes campos
+  // que o cliente mostra o aviso de xeque e a tela de "Xeque-mate!".
+  check("xeque-mate: o estado expõe inCheck/isCheckmate e indica o vencedor (pretas)", mateRes.game.inCheck === true && mateRes.game.isCheckmate === true && mateRes.game.result === "0-1", `inCheck=${mateRes.game.inCheck} mate=${mateRes.game.isCheckmate}`);
+  const mateRead = (await api(`/api/game?id=${accM.gameId}`, { token: t1 })).game;
+  check("xeque-mate: GET /api/game também expõe inCheck/isCheckmate", mateRead.inCheck === true && mateRead.isCheckmate === true && mateRead.status === "finished");
+  // Xeque sem mate (1.e4 e5 2.Dh5 Cc6 3.Dxf7+): o rei fica em xeque mas
+  // a partida continua — o aviso de xeque aparece sem a tela de mate.
+  // (Sem o bispo em c4, Dxf7+ não é mate: o rei pode comer a dama.)
+  const chC = await post("/api/challenge", { username: u2, timeControl: "3+2", variant: "padrao" }, t1);
+  const accC = await post("/api/challenge/respond", { challengeId: chC.challenge.id, accept: true }, t2);
+  await post("/api/move", { gameId: accC.gameId, from: "e2", to: "e4" }, t1);
+  await post("/api/move", { gameId: accC.gameId, from: "e7", to: "e5" }, t2);
+  await post("/api/move", { gameId: accC.gameId, from: "d1", to: "h5" }, t1);
+  await post("/api/move", { gameId: accC.gameId, from: "b8", to: "c6" }, t2);
+  const checkRes = await post("/api/move", { gameId: accC.gameId, from: "h5", to: "f7" }, t1);
+  check("xeque sem mate: Qxf7+ deixa o rei em xeque e a partida continua", checkRes.game.status === "active" && checkRes.game.inCheck === true && checkRes.game.isCheckmate === false, `lance=${checkRes.game.moves.at(-1)} inCheck=${checkRes.game.inCheck}`);
+  // Fecha a partida do teste (rei come a dama e brancas desistem), para
+  // os testes seguintes poderem pôr os mesmos jogadores na fila.
+  await post("/api/move", { gameId: accC.gameId, from: "e8", to: "f7" }, t2);
+  const checkEnd = await post("/api/resign", { gameId: accC.gameId }, t1);
+  check("xeque sem mate: após o xeque a partida continua e pode terminar (desistência)", checkEnd.game.status === "finished" && checkEnd.game.result === "0-1");
+
   // Fim por tempo (bandeira): era o caso que não gravava o ranking. A
   // bandeira só é descoberta quando alguém lê a partida (GET /api/game ou
   // /api/lobby), um caminho de leitura que nunca gravava — o Elo e o V/D
@@ -570,6 +592,7 @@ try {
   check("arena: pausar só existe na arena (torneio Suíço recusa)", pausedNonArena instanceof Error);
   const arenaHome = await fetch(BASE + "/").then((r) => r.text());
   check("arena: aba Torneios tem a opção Arena (60 min) e explica os pontos", arenaHome.includes("Arena (60 min)") && arenaHome.includes("pontos em dobro") && arenaHome.includes("7 torneios automáticos + 1 arena"));
+  check("xeque/xeque-mate: a tela da partida tem o aviso de xeque e a tela de fim por mate", arenaHome.includes("check-banner") && arenaHome.includes("Seu rei está em xeque") && arenaHome.includes("Você deu xeque no rei adversário") && arenaHome.includes("mate-banner") && arenaHome.includes("♔ Xeque-mate!") && arenaHome.includes("Você venceu por xeque-mate!"));
 
   // Pontinhos de destino: /api/legal diz quais destinos são capturas.
   const capQ1 = await post("/api/queue", { timeControl: "5+0" }, t1);
@@ -639,6 +662,7 @@ try {
   check("computador Fácil, jogador de brancas, sem relógio", botW.botGame?.status === "active" && botW.botGame.myColor === "w" && botW.botGame.timeControl === "none");
   const botM1 = await post("/api/bot/move", { botGameId: botW.botGame.id, from: "e2", to: "e4" }, t1);
   check("computador Fácil responde após e2-e4", botM1.botGame.moves.length === 2 && botM1.botGame.moves[0] === "e4" && botM1.botGame.status === "active");
+  check("jogo contra o computador expõe inCheck/isCheckmate (posição inicial, sem xeque)", botW.botGame.inCheck === false && botW.botGame.isCheckmate === false);
   const botM = await post("/api/bot/new", { level: "medio", color: "w", timeControl: "none" }, t1);
   const botM2 = await post("/api/bot/move", { botGameId: botM.botGame.id, from: "d2", to: "d4" }, t1);
   check("computador Médio responde após d2-d4", botM2.botGame.moves.length === 2 && botM2.botGame.status === "active");

@@ -56,6 +56,15 @@
   .muted{color:#aaa;font-size:14px} .err{color:#ff8080} .ok{color:#8fce6e}
   /* Jogadores online agora, bem visível no topo da aba Jogar. */
   .online{font-size:17px;font-weight:700;background:#1e3a1e;border-radius:8px;padding:8px 12px}
+  /* Aviso de xeque na partida: faixa bem visível, para quem está em
+     xeque e para quem deu o xeque. O som de xeque já existia. */
+  .check-banner{background:#8a6d1f;color:#fff;font-weight:700;font-size:17px;border-radius:8px;padding:10px 12px;margin:8px 0;text-align:center}
+  /* Fim por xeque-mate: tela de fim bem visível, com o vencedor em
+     destaque — não um fim qualquer. Os botões (Revanche, Nova partida,
+     Analisar) já existiam abaixo do tabuleiro. */
+  .mate-banner{background:#5b2b2b;border:2px solid #e74c3c;border-radius:10px;padding:14px;margin:8px 0;text-align:center}
+  .mate-banner .mate-title{font-size:26px;font-weight:800;color:#fff}
+  .mate-banner .mate-sub{font-size:16px;font-weight:700;color:#ffd9d9;margin-top:4px}
   table{border-collapse:collapse;width:100%} td,th{padding:5px 6px;border-bottom:1px solid #3a3733;text-align:left;font-size:14px}
   .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
   .badge{display:inline-block;background:#8a6d1f;color:#fff;font-weight:700;font-size:12px;border-radius:6px;padding:2px 7px;margin-left:4px}
@@ -136,7 +145,7 @@ const tcLabel=k=>k==='none'?'Sem relógio':(lobby?.timeControls||[]).find(t=>t.k
 // verdade (lance novo, fim de partida, oferta...). O relógio é atualizado
 // sozinho, por texto, sem reconstruir o tabuleiro.
 let lastGameSig='', lobbySig='';
-function gameSig(g){return [g.fen,g.moves.join(','),g.status,g.result||'',g.endReason||'',g.drawOfferBy??'',g.rematchOfferBy??'',g.rematchGameId??'',JSON.stringify(g.pockets||{}),g.whiteDelta??'',g.blackDelta??''].join('|');}
+function gameSig(g){return [g.fen,g.moves.join(','),g.status,g.result||'',g.endReason||'',g.inCheck?'check':'',g.isCheckmate?'mate':'',g.drawOfferBy??'',g.rematchOfferBy??'',g.rematchGameId??'',JSON.stringify(g.pockets||{}),g.whiteDelta??'',g.blackDelta??''].join('|');}
 function validateSelection(){
   if(!selected||selected.startsWith('drop:')||!game)return;
   const b=fenBoard(game.fen),r=8-(+selected[1]),c='abcdefgh'.indexOf(selected[0]);
@@ -467,6 +476,28 @@ function renderGame(app){
       eloLine=`<p><b>Elo — Brancas ${sgn(game.whiteDelta)} · Pretas ${sgn(game.blackDelta)}</b></p>`;
     }
   }
+  // Aviso de xeque: aparece para quem está em xeque e para quem deu o
+  // xeque — online, contra o computador, torneios e arena. Quem está em
+  // xeque é sempre o lado a quem cabe jogar (game.turn).
+  let checkBanner='';
+  if(game.status==='active'&&game.inCheck){
+    const checkedSide=game.turn==='w'?'Brancas':'Pretas';
+    checkBanner=me===game.turn
+      ?`<div class="check-banner">⚠️ Xeque! Seu rei está em xeque — defenda o rei.</div>`
+      :me
+        ?`<div class="check-banner">⚠️ Xeque! Você deu xeque no rei adversário.</div>`
+        :`<div class="check-banner">⚠️ Xeque ao rei das ${checkedSide}!</div>`;
+  }
+  // Fim por xeque-mate: tela de fim bem visível, com o vencedor em
+  // destaque. O delta de Elo (eloLine) e os botões (Revanche, Nova
+  // partida, Analisar) continuam abaixo do tabuleiro, como antes.
+  let mateBanner='';
+  if(game.status==='finished'&&game.endReason==='checkmate'){
+    const winnerName=game.result==='1-0'?game.white.name:game.black.name;
+    const winnerSide=game.result==='1-0'?'Brancas':'Pretas';
+    const mateSub=me?(me===(game.result==='1-0'?'w':'b')?`Você venceu por xeque-mate!`:`Você perdeu por xeque-mate — ${esc(winnerName)} venceu.`):`Xeque-mate — ${winnerSide} venceram!`;
+    mateBanner=`<div class="mate-banner"><div class="mate-title">♔ Xeque-mate!</div><div class="mate-sub">${mateSub}</div></div>`;
+  }
   // Tabuleiro virado para quem joga de pretas: as pretas ficam embaixo
   // (do lado do jogador) e as brancas em cima. Vale para a partida
   // online e para o jogo contra o computador. Quem só assiste (myColor
@@ -477,7 +508,7 @@ function renderGame(app){
   const clockWHtml = `<span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}" id="clockW">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span>`;
   // Com o tabuleiro virado, o relógio do jogador (pretas) fica embaixo.
   const clocksHtml = flipped ? clockWHtml + clockBHtml : clockBHtml + clockWHtml;
-  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
+  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${checkBanner}${mateBanner}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
     ${clocksHtml}</div>`}
   <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${eloLine}${game.status==='finished'&&isBot&&!profile?'<p class="muted">🙂 Gostou? Crie sua conta grátis para jogar online, entrar no ranking Elo e participar de torneios.</p>':''}
   <div class="board">`;
