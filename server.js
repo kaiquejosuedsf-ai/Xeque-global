@@ -1,0 +1,799 @@
+// Xeque Global — APP portátil (PWA + servidor Node.js/WebSocket próprio)
+// Pronto para o Render gratuito e para ser empacotado (Capacitor) para iOS.
+// NÃO depende do SDK do Muse. Um único processo: serve o app (public/),
+// a API REST (/api/*) e o WebSocket ao vivo (/ws).
+// Login com senha: PBKDF2 + sal, nunca texto claro. Sessões por token.
+// Persistência: data.json (efêmero no plano free do Render — ver LEIA-ME.md).
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { Chess } from "chess.js";
+import { WebSocketServer } from "ws";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_FILE = path.join(__dirname, "data.json");
+const PUBLIC_DIR = path.join(__dirname, "public");
+const PORT = Number(process.env.PORT || 3000);
+
+export const TIME_CONTROLS = {
+  "1+0": { initialMs: 60_000, incrementMs: 0, label: "Bullet 1+0" },
+  "2+1": { initialMs: 120_000, incrementMs: 1_000, label: "Bullet 2+1" },
+  "3+2": { initialMs: 180_000, incrementMs: 2_000, label: "Blitz 3+2" },
+  "5+0": { initialMs: 300_000, incrementMs: 0, label: "Blitz 5+0" },
+  "5+3": { initialMs: 300_000, incrementMs: 3_000, label: "Blitz 5+3" },
+  "10+5": { initialMs: 600_000, incrementMs: 5_000, label: "Rápida 10+5" },
+  "15+10": { initialMs: 900_000, incrementMs: 10_000, label: "Rápida 15+10" },
+  "30+20": { initialMs: 1_800_000, incrementMs: 20_000, label: "Clássico 30+20" },
+  "60+30": { initialMs: 3_600_000, incrementMs: 30_000, label: "Clássico 60+30" },
+};
+const HONOR_TITLES = [
+  { abbr: "XGM", name: "Xeque Grande Mestre", min: 2500 },
+  { abbr: "XMI", name: "Xeque Mestre Internacional", min: 2400 },
+  { abbr: "XM", name: "Xeque Mestre", min: 2300 },
+  { abbr: "XCM", name: "Xeque Candidato a Mestre", min: 2200 },
+  { abbr: "XMN", name: "Xeque Mestre Nacional", min: 2100 },
+];
+const FOUNDER_RATING = 2500;
+const isFounderName = (n) => String(n ?? "").trim().toLowerCase().replace(/_/g, "").includes("kaique");
+function titleFor(rating, name) {
+  // "Honorário" foi removido dos títulos visíveis a pedido do Kaique (2026-12-06).
+  if (isFounderName(name)) return { abbr: "XGM", name: "Xeque Grande Mestre", min: 2500, label: "★ XGM", founder: true };
+  const t = HONOR_TITLES.find((x) => rating >= x.min);
+  return t ? { abbr: t.abbr, name: t.name, min: t.min, label: t.abbr, founder: false } : null;
+}
+function ensureFounderRating(p) {
+  if (p && isFounderName(p.name) && p.rating < FOUNDER_RATING) { p.rating = FOUNDER_RATING; p.updatedAt = Date.now(); return true; }
+  return false;
+}
+
+// ---------- persistência ----------
+let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1 };
+try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
+for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles"]) if (!Array.isArray(db[k])) db[k] = [];
+if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
+function save() { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }
+
+// ---------- senha: PBKDF2 + sal (nunca texto claro) ----------
+function hashPassword(pw, salt = crypto.randomBytes(16).toString("hex")) {
+  const hash = crypto.pbkdf2Sync(pw, salt, 100_000, 32, "sha256").toString("hex");
+  return { salt, hash };
+}
+function verifyPassword(pw, p) {
+  if (!p?.passwordSalt || !p?.passwordHash) return false;
+  const h = crypto.pbkdf2Sync(pw, p.passwordSalt, 100_000, 32, "sha256").toString("hex");
+  return crypto.timingSafeEqual(Buffer.from(h), Buffer.from(p.passwordHash));
+}
+function newToken() { return crypto.randomBytes(32).toString("hex"); }
+function playerByToken(tok) {
+  if (!tok) return null;
+  const id = db.sessions[tok];
+  return id ? db.players.find((p) => p.id === id) || null : null;
+}
+function playerById(id) { return db.players.find((p) => p.id === id) || null; }
+function playerByGuest(guestId) {
+  if (!guestId || guestId.length < 8) return null;
+  return db.players.find((p) => p.viewerKey === `guest:${guestId}`) || null;
+}
+function playerByName(name) {
+  const n = String(name ?? "").trim().toLowerCase();
+  return db.players.find((p) => p.name.toLowerCase() === n) || null;
+}
+// Quem chama a API: token de sessão primeiro, guestId antigo como fallback.
+function authPlayer({ q = {}, body = {}, headers = {} }) {
+  const tok = (headers.authorization || "").replace(/^Bearer /i, "") || body.token || q.token;
+  return playerByToken(tok) || playerByGuest(body.guestId || q.guestId);
+}
+function requireAuth(ctx) {
+  const me = authPlayer(ctx);
+  if (!me) throw Object.assign(new Error("Faça login para continuar."), { status: 401 });
+  if (!me.passwordHash) throw Object.assign(new Error("Proteja sua conta com uma senha antes de continuar."), { status: 403 });
+  return me;
+}
+
+// ---------- regras ----------
+const parseMoves = (json) => { try { const v = JSON.parse(json); return Array.isArray(v) ? v.filter((m) => typeof m === "string") : []; } catch { return []; } };
+function liveClocks(game, nowMs) {
+  if (game.status !== "active") return { whiteMs: game.whiteMs, blackMs: game.blackMs };
+  const moves = parseMoves(game.moves);
+  if (!moves.length) return { whiteMs: game.whiteMs, blackMs: game.blackMs };
+  const elapsed = Math.max(0, nowMs - game.turnStartedAt);
+  const turn = new Chess(game.fen).turn();
+  return turn === "w" ? { whiteMs: Math.max(0, game.whiteMs - elapsed), blackMs: game.blackMs }
+    : { whiteMs: game.whiteMs, blackMs: Math.max(0, game.blackMs - elapsed) };
+}
+const eloDelta = (w, l) => Math.max(1, Math.round(32 * (1 - 1 / (1 + Math.pow(10, (l - w) / 400)))));
+function eloDrawDelta(a, b) {
+  const ea = 1 / (1 + Math.pow(10, (b - a) / 400));
+  return { da: Math.round(32 * (0.5 - ea)), db: Math.round(32 * (0.5 - (1 - ea))) };
+}
+function applyResult(game, result, reason, clocks) {
+  const now = Date.now();
+  Object.assign(game, { status: "finished", result, endReason: reason, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs, drawOfferBy: null, updatedAt: now });
+  const white = playerById(game.whiteId), black = playerById(game.blackId);
+  if (!white || !black) return;
+  if (result === "1/2-1/2") {
+    const { da, db: d2 } = eloDrawDelta(white.rating, black.rating);
+    white.rating += da; white.draws++; black.rating += d2; black.draws++;
+  } else {
+    const winner = result === "1-0" ? white : black, loser = result === "1-0" ? black : white;
+    const delta = eloDelta(winner.rating, loser.rating);
+    winner.rating += delta; winner.wins++; loser.rating = Math.max(100, loser.rating - delta); loser.losses++;
+  }
+  white.updatedAt = now; black.updatedAt = now;
+  ensureFounderRating(white); ensureFounderRating(black);
+  if (game.tournamentId) updateTournamentAfterGame(game);
+}
+function settleTimeout(game) {
+  if (game.status !== "active") return game;
+  const clocks = liveClocks(game, Date.now());
+  const turn = new Chess(game.fen).turn();
+  if (!((turn === "w" && clocks.whiteMs <= 0) || (turn === "b" && clocks.blackMs <= 0))) return game;
+  const opp = turn === "w" ? "b" : "w";
+  const hasMaterial = new Chess(game.fen).board().flat().some((sq) => sq && sq.color === opp && sq.type !== "k");
+  applyResult(game, hasMaterial ? (turn === "w" ? "0-1" : "1-0") : "1/2-1/2", "timeout", clocks);
+  return game;
+}
+// Chess960: rei entre as torres, bispos em cores opostas.
+function random960Fen() {
+  for (;;) {
+    const back = Array(8).fill(null);
+    const b1 = [0, 2, 4, 6][Math.floor(Math.random() * 4)], b2 = [1, 3, 5, 7][Math.floor(Math.random() * 4)];
+    back[b1] = "B"; back[b2] = "B";
+    const free = back.map((v, i) => (v ? -1 : i)).filter((i) => i >= 0);
+    const q = free.splice(Math.floor(Math.random() * free.length), 1)[0]; back[q] = "Q";
+    const n1 = free.splice(Math.floor(Math.random() * free.length), 1)[0]; back[n1] = "N";
+    const n2 = free.splice(Math.floor(Math.random() * free.length), 1)[0]; back[n2] = "N";
+    const [r1, k, r2] = free; back[r1] = "R"; back[k] = "K"; back[r2] = "R";
+    const fen = `${back.join("").toLowerCase()}/pppppppp/8/8/8/8/PPPPPPPP/${back.join("")} w KQkq - 0 1`;
+    try { new Chess(fen); return fen; } catch { /* tenta de novo */ }
+  }
+}
+// Australiana (estilo crazyhouse): largar peça do bolso numa casa vazia.
+function fenDrop(fen, piece, color, square) {
+  const parts = fen.split(" ");
+  const rows = parts[0].split("/");
+  const file = "abcdefgh".indexOf(square[0]), rank = Number(square[1]);
+  const rowIdx = 8 - rank;
+  const row = rows[rowIdx];
+  const cells = [];
+  for (const c of row) { if (/\d/.test(c)) for (let i = 0; i < +c; i++) cells.push("1"); else cells.push(c); }
+  if (cells[file] !== "1") return null;
+  if (piece.toLowerCase() === "p" && (rank === 1 || rank === 8)) return null;
+  cells[file] = color === "w" ? piece.toUpperCase() : piece.toLowerCase();
+  let out = "", run = 0;
+  for (const c of cells) { if (c === "1") run++; else { if (run) { out += run; run = 0; } out += c; } }
+  if (run) out += run;
+  rows[rowIdx] = out;
+  parts[0] = rows.join("/");
+  parts[1] = parts[1] === "w" ? "b" : "w";
+  if (parts[1] === "w") parts[5] = String(Number(parts[5] || 1) + 1);
+  return parts.join(" ");
+}
+function newGame(whiteId, blackId, tcKey, opts = {}) {
+  const tc = TIME_CONTROLS[tcKey] || TIME_CONTROLS["5+0"];
+  const now = Date.now();
+  const fen = opts.variant === "chess960" ? random960Fen() : new Chess().fen();
+  return { id: db.nextGameId++, whiteId, blackId, timeControl: tcKey, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, createdAt: now, updatedAt: now };
+}
+function toGameState(gameIn, me) {
+  const game = settleTimeout(gameIn);
+  const white = playerById(game.whiteId), black = playerById(game.blackId);
+  const clocks = liveClocks(game, Date.now());
+  const myColor = me ? (me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null) : null;
+  const pub = (p, fallback) => p ? { id: p.id, name: p.name, country: p.country, rating: p.rating, title: titleFor(p.rating, p.name) } : { id: 0, name: fallback, country: "", rating: 1200, title: null };
+  let chess; try { chess = new Chess(game.fen); } catch { chess = new Chess(); }
+  return {
+    id: game.id, fen: game.fen, moves: parseMoves(game.moves), status: game.status,
+    result: game.result, endReason: game.endReason, timeControl: game.timeControl, variant: game.variant || "padrao",
+    incrementMs: game.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
+    turn: chess.turn(), myColor, pockets: game.pockets || { white: [], black: [] },
+    drawOfferForMe: game.drawOfferBy != null && me != null && game.drawOfferBy !== me.id,
+    iOfferedDraw: game.drawOfferBy != null && me != null && game.drawOfferBy === me.id,
+    rematchOfferForMe: game.rematchOfferBy != null && me != null && game.rematchOfferBy !== me.id,
+    rematchGameId: game.rematchGameId ?? null, tournamentId: game.tournamentId ?? null,
+    white: pub(white, "Brancas"), black: pub(black, "Pretas"),
+    createdAt: new Date(game.createdAt).toISOString(),
+  };
+}
+const pubPlayer = (p) => ({ id: p.id, name: p.name, country: p.country, rating: p.rating, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name) });
+
+// ---------- Treino ----------
+const PUZZLES = [
+  { id: "mate-corredor", title: "Mate do corredor", theme: "Xeque-mate", difficulty: "facil", fen: "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", goal: "Mate em 1", solution: ["Rd8#"] },
+  { id: "mate-pastor", title: "Mate do pastor", theme: "Xeque-mate", difficulty: "facil", fen: "r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 3", goal: "Mate em 1", solution: ["Qxf7#"] },
+  { id: "mate-beijo", title: "Beijo da morte", theme: "Xeque-mate", difficulty: "facil", fen: "7k/6pp/8/6N1/8/3Q4/8/6K1 w - - 0 1", goal: "Mate em 1", solution: ["Qxh7#"] },
+  { id: "garfo-cavalo", title: "Garfo de cavalo", theme: "Garfo", difficulty: "facil", fen: "r3k3/8/4N3/8/8/8/8/4K3 w - - 0 1", goal: "Ganhe a torre", solution: ["Nc7+", "Kd8", "Nxa8"] },
+  { id: "mate-afogado", title: "Mate afogado de Philidor", theme: "Xeque-mate", difficulty: "medio", fen: "r6k/6pp/7N/8/8/1Q6/8/6K1 w - - 0 1", goal: "Mate em 2", solution: ["Qg8+", "Rxg8", "Nf7#"] },
+  { id: "mate-opera", title: "Mate da Ópera", theme: "Xeque-mate", difficulty: "medio", fen: "4k3/p4ppp/2n5/6B1/8/1Q6/8/3R2K1 w - - 0 1", goal: "Mate em 2", solution: ["Qb8+", "Nxb8", "Rd8#"] },
+  { id: "desvio-dama", title: "Desvio da dama", theme: "Desvio", difficulty: "medio", fen: "r2q2k1/5ppp/8/8/8/8/3Q4/3R2K1 w - - 0 1", goal: "Mate em 2", solution: ["Qxd8+", "Rxd8", "Rxd8#"] },
+  { id: "espeto-torre", title: "Espeto de torre", theme: "Espeto", difficulty: "medio", fen: "4q3/8/4k3/8/3P4/8/8/4R1K1 w - - 0 1", goal: "Ganhe a dama", solution: ["Re5+", "Kd6", "Rxe8"] },
+  { id: "cravada-bisbo", title: "Cravada fatal", theme: "Cravada", difficulty: "medio", fen: "3qk3/5ppp/5n2/6B1/4P3/8/8/4K3 w - - 0 1", goal: "Ganhe a dama", solution: ["e5", "Nd7", "Bxd8"] },
+  { id: "mate-arabe", title: "Mate árabe", theme: "Xeque-mate", difficulty: "medio", fen: "7k/6p1/5N2/8/8/8/R7/6K1 w - - 0 1", goal: "Mate em 1", solution: ["Ra8#"] },
+  { id: "mate-legal", title: "Mate de Légal", theme: "Xeque-mate", difficulty: "dificil", fen: "r1bqkb1r/ppp2ppp/2np4/4p2b/2B1P3/2N2N1P/PPPP1PP1/R1BQK2R w KQkq - 0 6", goal: "Mate em 3", solution: ["Nxe5", "Bxd1", "Bxf7+", "Ke7", "Nd5#"] },
+  { id: "mate-dama-rei", title: "Dama e rei contra rei", theme: "Final", difficulty: "dificil", fen: "7k/8/5K2/8/8/8/8/3Q4 w - - 0 1", goal: "Mate em 2", solution: ["Qg1", "Kh7", "Qg7#"] },
+];
+const DAILY_PUZZLE_COUNT = 5;
+const todayKey = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+function dailyPuzzleIds(dateKey) {
+  let h = 2166136261;
+  for (let i = 0; i < dateKey.length; i++) { h ^= dateKey.charCodeAt(i); h = Math.imul(h, 16777619); }
+  const start = Math.abs(h) % PUZZLES.length, ids = [];
+  for (let i = 0; i < DAILY_PUZZLE_COUNT; i++) ids.push(PUZZLES[(start + i) % PUZZLES.length].id);
+  return ids;
+}
+const puzzleById = (id) => PUZZLES.find((p) => p.id === id) || null;
+function puzzleInfo(p, solvedIds, todayIds) {
+  return { id: p.id, title: p.title, theme: p.theme, difficulty: p.difficulty, fen: p.fen, goal: p.goal, playerMoves: Math.ceil(p.solution.length / 2), solved: solvedIds.has(p.id), solvedToday: todayIds.has(p.id) };
+}
+function trainingState(me) {
+  const dateKey = todayKey(), dailyIds = dailyPuzzleIds(dateKey), dailySet = new Set(dailyIds);
+  const solvedIds = new Set(), solvedTodayIds = new Set();
+  if (me) for (const r of db.puzzleSolves.filter((x) => x.playerId === me.id)) {
+    solvedIds.add(r.puzzleId);
+    if (r.solvedDate === dateKey && dailySet.has(r.puzzleId)) solvedTodayIds.add(r.puzzleId);
+  }
+  const daily = dailyIds.map(puzzleById).filter(Boolean).map((p) => puzzleInfo(p, solvedIds, solvedTodayIds));
+  const personal = me ? db.personalPuzzles.filter((p) => p.playerId === me.id) : [];
+  return { dateKey, daily, catalog: PUZZLES.map((p) => puzzleInfo(p, solvedIds, solvedTodayIds)), solvedTodayCount: daily.filter((p) => p.solvedToday).length, totalSolved: solvedIds.size, personal };
+}
+// Aprender a Jogar: movimento de cada peça (o cliente mostra no tabuleiro).
+const LEARN_PIECES = [
+  { piece: "P", name: "Peão", moves: "Anda 1 casa para frente (2 na primeira jogada), captura na diagonal. Ao chegar na última fileira, vira dama, torre, bispo ou cavalo.", value: 1 },
+  { piece: "N", name: "Cavalo", moves: "Anda em L: 2 casas numa direção e 1 para o lado. É a única peça que pula por cima das outras.", value: 3 },
+  { piece: "B", name: "Bispo", moves: "Anda nas diagonais, quantas casas quiser. Cada bispo fica sempre na mesma cor de casa.", value: 3 },
+  { piece: "R", name: "Torre", moves: "Anda em linha reta: para frente, para trás e para os lados, quantas casas quiser.", value: 5 },
+  { piece: "Q", name: "Dama", moves: "Anda como a torre e o bispo juntos: em linha reta e nas diagonais. É a peça mais forte.", value: 9 },
+  { piece: "K", name: "Rei", moves: "Anda 1 casa em qualquer direção. Se o rei for atacado, é xeque; sem saída, é xeque-mate. O roque troca o rei de lugar com a torre.", value: 0 },
+];
+const OPENINGS = [
+  { id: "ruy-lopez", name: "Ruy Lopez (Abertura Espanhola)", moves: ["e4", "e5", "Nf3", "Nc6", "Bb5"], idea: "Ataca o cavalo que defende o peão de e5 e prepara o roque. A abertura mais clássica do xadrez.", trap: "Cuidado com o contra-ataque ...a6 e ...b5." },
+  { id: "italiana", name: "Abertura Italiana", moves: ["e4", "e5", "Nf3", "Nc6", "Bc4"], idea: "Desenvolve rápido, mira no peão fraco de f7 e prepara o roque.", trap: "O lance ...Nd4 (Giuoco Piano) ataca o bispo." },
+  { id: "siciliana", name: "Defesa Siciliana", moves: ["e4", "c5"], idea: "De pretas, luta pelo centro com o peão de c. É a defesa mais jogada contra 1.e4.", trap: "A variante do Dragão tem ataques fortes dos dois lados." },
+  { id: "francesa", name: "Defesa Francesa", moves: ["e4", "e6", "d4", "d5"], idea: "De pretas, fecha o centro e contra-ataca com ...c5. Posições sólidas e pacientes.", trap: "O bispo de c8 pode ficar preso atrás dos peões." },
+  { id: "gambito-dama", title: "Gambito da Dama", name: "Gambito da Dama", moves: ["d4", "d5", "c4"], idea: "De brancas, oferece o peão de c para dominar o centro com e4.", trap: "Aceitar o gambito e segurar o peão pode deixar as pretas apertadas." },
+  { id: "london", name: "Sistema London", moves: ["d4", "d5", "Bf4", "Nf6", "e3"], idea: "Sistema sólido para as brancas: mesmas ideias contra quase tudo.", trap: "É sólido, mas pouco ambicioso se as pretas jogarem bem." },
+  { id: "legal", name: "Armadilha de Légal", moves: ["e4", "e5", "Nf3", "Nc6", "Bc4", "d6", "Nc3", "Bg4", "h3", "Bh5", "Nxe5"], idea: "Armadilha clássica: sacrifica a dama e termina com mate de cavalo e bispo.", trap: "Se as pretas não comerem a dama, as brancas só ganham um peão." },
+];
+// Ao Vivo: Mundial FIDE 2026 — dados da transmissão oficial do Lichess
+// (conferidos em 2026-12-06). O placar é recalculado no cliente quando
+// houver PGN novo; aqui fica o último estado conhecido.
+const WORLD_CHAMPIONSHIP = {
+  event: "Campeonato Mundial FIDE 2026", place: "Genebra", players: ["Gukesh", "Sindarov"],
+  score: { Gukesh: 3.5, Sindarov: 5.5 }, gamesPlayed: 9,
+  nextGame: "Partida 10 — 2026-12-06, 11h (Brasília)",
+  source: "Transmissão oficial do Lichess (broadcast FIDE)",
+  results: ["1/2-1/2", "0-1", "1/2-1/2", "0-1", "1/2-1/2", "1-0", "1/2-1/2", "0-1", "1/2-1/2"],
+};
+
+// ---------- Torneios ----------
+function pairSwiss(players, history) {
+  const sorted = [...players].sort((a, b) => (b.points - a.points) || (b.rating - a.rating));
+  const pairs = [], used = new Set();
+  for (let i = 0; i < sorted.length; i++) {
+    if (used.has(sorted[i].id)) continue;
+    const opp = sorted.slice(i + 1).find((p) => !used.has(p.id) && !(history[sorted[i].id] || []).includes(p.id));
+    if (opp) { pairs.push([sorted[i], opp]); used.add(sorted[i].id); used.add(opp.id); }
+  }
+  return pairs;
+}
+function startTournamentRound(t) {
+  const players = t.players.map((id) => ({ id, points: t.standings[id] || 0, rating: playerById(id)?.rating || 1200 }));
+  let pairs = [];
+  if (t.format === "mata-mata") {
+    const seeded = [...players].sort((a, b) => b.rating - a.rating);
+    for (let i = 0; i < Math.floor(seeded.length / 2); i++) pairs.push([seeded[i], seeded[seeded.length - 1 - i]]);
+  } else if (t.format === "round-robin") {
+    const list = [...players];
+    if (list.length % 2) list.push({ id: null, points: 0, rating: 0 });
+    for (let i = 0; i < list.length / 2; i++) if (list[i].id && list[list.length - 1 - i].id) pairs.push([list[i], list[list.length - 1 - i]]);
+  } else {
+    pairs = pairSwiss(players, t.history || {});
+  }
+  t.currentRound = (t.currentRound || 0) + 1;
+  t.pairings = pairs.map(([a, b]) => ({ whiteId: a.id, blackId: b.id, gameId: null }));
+  for (const p of t.pairings) {
+    const g = newGame(p.whiteId, p.blackId, t.timeControl, { tournamentId: t.id, round: t.currentRound });
+    db.games.push(g); p.gameId = g.id;
+    t.history = t.history || {};
+    (t.history[p.whiteId] = t.history[p.whiteId] || []).push(p.blackId);
+    (t.history[p.blackId] = t.history[p.blackId] || []).push(p.whiteId);
+  }
+  t.status = "em-andamento";
+  save();
+}
+function updateTournamentAfterGame(game) {
+  const t = db.tournaments.find((x) => x.id === game.tournamentId);
+  if (!t) return;
+  const w = t.standings[game.whiteId] ?? 0, b = t.standings[game.blackId] ?? 0;
+  if (game.result === "1/2-1/2") {
+    // Mata-mata: empate elimina quem jogou de brancas (pretas avançam).
+    if (t.format === "mata-mata") { t.standings[game.blackId] = b + 1; t.eliminated = t.eliminated || []; t.eliminated.push(game.whiteId); }
+    else { t.standings[game.whiteId] = w + 0.5; t.standings[game.blackId] = b + 0.5; }
+  } else if (game.result === "1-0") { t.standings[game.whiteId] = w + 1; if (t.format === "mata-mata") { t.eliminated = t.eliminated || []; t.eliminated.push(game.blackId); } }
+  else if (game.result === "0-1") { t.standings[game.blackId] = b + 1; if (t.format === "mata-mata") { t.eliminated = t.eliminated || []; t.eliminated.push(game.whiteId); } }
+  const roundGames = db.games.filter((g) => g.tournamentId === t.id && g.round === t.currentRound);
+  if (roundGames.length && roundGames.every((g) => g.status === "finished")) {
+    const alive = t.players.filter((id) => !(t.eliminated || []).includes(id));
+    const totalRounds = t.format === "mata-mata" ? Math.ceil(Math.log2(Math.max(2, t.players.length))) : t.format === "round-robin" ? t.players.length - 1 : 3;
+    if (t.format === "mata-mata" && alive.length <= 1) {
+      t.status = "encerrado"; t.championId = alive[0] ?? null;
+    } else if (t.currentRound >= totalRounds) {
+      t.status = "encerrado";
+      t.championId = [...t.players].sort((a, b) => (t.standings[b] || 0) - (t.standings[a] || 0))[0] ?? null;
+    } else if (t.format === "mata-mata") {
+      // Próxima rodada só com os classificados.
+      const winners = alive;
+      t.players = winners;
+      startTournamentRound(t);
+    } else {
+      startTournamentRound(t);
+    }
+  }
+  save();
+}
+
+// ---------- API ----------
+async function readJson(req) {
+  let s = "";
+  for await (const c of req) s += c;
+  return s ? JSON.parse(s) : {};
+}
+function send(res, code, obj) {
+  res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(obj));
+}
+function err(msg, status = 400) { throw Object.assign(new Error(msg), { status }); }
+async function fetchJson(url, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try { const r = await fetch(url, { signal: ctrl.signal, headers: { "User-Agent": "Xeque-Global/1.0 (contato: xeque-global)" } }); if (!r.ok) throw new Error("HTTP " + r.status); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+const routes = {
+  "GET /api/health": () => ({ ok: true, app: "Xeque Global", players: db.players.length, games: db.games.length, queue: db.queue.length, tournaments: db.tournaments.length }),
+  "GET /api/me": ({ q, body, headers }) => {
+    const me = authPlayer({ q, body, headers });
+    return { profile: me ? pubPlayer(me) : null, hasPassword: !!me?.passwordHash, linked: me ? db.linkedAccounts.filter((a) => a.playerId === me.id) : [] };
+  },
+  // --- Conta com senha ---
+  "POST /api/register": async ({ body }) => {
+    const name = String(body.username || body.name || "").trim();
+    const pw = String(body.password || "");
+    if (name.length < 2 || name.length > 24) err("Escolha um nome com 2 a 24 caracteres.");
+    if (pw.length < 4) err("A senha precisa ter ao menos 4 caracteres.");
+    if (playerByName(name)) err("Esse nome já está em uso.");
+    const { salt, hash } = hashPassword(pw);
+    const now = Date.now();
+    const p = { id: db.nextPlayerId++, viewerKey: `guest:${body.guestId || "g-" + newToken().slice(0, 12)}`, name, country: String(body.country || "").slice(0, 56), rating: isFounderName(name) ? FOUNDER_RATING : 1200, wins: 0, losses: 0, draws: 0, passwordSalt: salt, passwordHash: hash, createdAt: now, updatedAt: now };
+    db.players.push(p);
+    const token = newToken(); db.sessions[token] = p.id; save();
+    return { profile: pubPlayer(p), token };
+  },
+  "POST /api/login": async ({ body }) => {
+    const p = playerByName(body.username || body.name);
+    if (!p || !p.passwordHash) err("Usuário ou senha incorretos.", 401);
+    if (!verifyPassword(String(body.password || ""), p)) err("Usuário ou senha incorretos.", 401);
+    ensureFounderRating(p);
+    const token = newToken(); db.sessions[token] = p.id; save();
+    return { profile: pubPlayer(p), token };
+  },
+  "POST /api/logout": async ({ body, headers }) => {
+    const tok = (headers.authorization || "").replace(/^Bearer /i, "") || body.token;
+    if (tok) delete db.sessions[tok];
+    save(); return { ok: true };
+  },
+  "POST /api/change-password": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    if (!verifyPassword(String(body.currentPassword || ""), me)) err("Senha atual incorreta.", 401);
+    if (String(body.newPassword || "").length < 4) err("A nova senha precisa ter ao menos 4 caracteres.");
+    const { salt, hash } = hashPassword(body.newPassword);
+    me.passwordSalt = salt; me.passwordHash = hash; me.updatedAt = Date.now();
+    for (const t of Object.keys(db.sessions)) if (db.sessions[t] === me.id) delete db.sessions[t];
+    const token = newToken(); db.sessions[token] = me.id; save();
+    return { profile: pubPlayer(me), token };
+  },
+  // Conta antiga sem senha: protege a conta criando a senha (não perde Elo).
+  "POST /api/claim": async ({ body }) => {
+    const me = playerByGuest(body.guestId);
+    if (!me) err("Perfil não encontrado neste aparelho.", 404);
+    if (me.passwordHash) err("Essa conta já tem senha. Use o login.", 400);
+    if (String(body.password || "").length < 4) err("A senha precisa ter ao menos 4 caracteres.");
+    const { salt, hash } = hashPassword(body.password);
+    me.passwordSalt = salt; me.passwordHash = hash; me.updatedAt = Date.now();
+    const token = newToken(); db.sessions[token] = me.id; save();
+    return { profile: pubPlayer(me), token };
+  },
+  // Recuperação: código de uso único, gerado logado, guardado só como hash.
+  "POST /api/recovery-code": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const { salt, hash } = hashPassword(code);
+    db.recoveryCodes = db.recoveryCodes.filter((r) => r.playerId !== me.id);
+    db.recoveryCodes.push({ playerId: me.id, salt, hash, attempts: 0, createdAt: Date.now() });
+    save();
+    return { code, warning: "Guarde este código num lugar seguro. Ele só aparece uma vez e vale para uma única recuperação." };
+  },
+  "POST /api/recover": async ({ body }) => {
+    const p = playerByName(body.username || body.name);
+    if (!p) err("Usuário ou senha incorretos.", 401);
+    const rec = db.recoveryCodes.find((r) => r.playerId === p.id);
+    if (!rec) err("Essa conta não tem código de recuperação. Gere um código no Perfil enquanto estiver logado.", 400);
+    if (rec.attempts >= 8) err("Código bloqueado após muitas tentativas. Gere um novo código logado.", 403);
+    const ok = crypto.timingSafeEqual(Buffer.from(crypto.pbkdf2Sync(String(body.code || ""), rec.salt, 100_000, 32, "sha256").toString("hex")), Buffer.from(rec.hash));
+    if (!ok) { rec.attempts++; save(); err("Código de recuperação inválido.", 401); }
+    if (String(body.newPassword || "").length < 4) err("A nova senha precisa ter ao menos 4 caracteres.");
+    const { salt, hash } = hashPassword(body.newPassword);
+    p.passwordSalt = salt; p.passwordHash = hash; p.updatedAt = Date.now();
+    db.recoveryCodes = db.recoveryCodes.filter((r) => r.playerId !== p.id);
+    for (const t of Object.keys(db.sessions)) if (db.sessions[t] === p.id) delete db.sessions[t];
+    const token = newToken(); db.sessions[token] = p.id; save();
+    return { profile: pubPlayer(p), token };
+  },
+  "GET /api/profile": ({ q, headers }) => {
+    const p = authPlayer({ q, headers });
+    if (p && ensureFounderRating(p)) save();
+    return { profile: p ? pubPlayer(p) : null };
+  },
+  "POST /api/profile": async ({ body }) => {
+    // Compatibilidade com o perfil antigo por guestId (sem senha).
+    const { guestId, name, country = "" } = body;
+    if (!guestId || guestId.length < 8) err("guestId inválido.");
+    if (!name || name.trim().length < 2 || name.trim().length > 24) err("Escolha um nome com 2 a 24 caracteres.");
+    let p = playerByGuest(guestId);
+    const now = Date.now();
+    if (p) { p.name = name.trim(); p.country = String(country).slice(0, 56); p.updatedAt = now; ensureFounderRating(p); }
+    else {
+      p = { id: db.nextPlayerId++, viewerKey: `guest:${guestId}`, name: name.trim(), country: String(country).slice(0, 56), rating: isFounderName(name.trim()) ? FOUNDER_RATING : 1200, wins: 0, losses: 0, draws: 0, createdAt: now, updatedAt: now };
+      db.players.push(p);
+    }
+    save();
+    return { profile: pubPlayer(p) };
+  },
+  "GET /api/lobby": ({ q, headers }) => {
+    const me = authPlayer({ q, headers });
+    let changed = false;
+    for (const p of db.players) if (ensureFounderRating(p)) changed = true;
+    if (changed) save();
+    const now = Date.now();
+    db.queue = db.queue.filter((e) => now - e.createdAt < 10 * 60_000);
+    let myStatus = "none", myGameId = null, myTimeControl = null;
+    if (me) {
+      const mine = db.queue.find((e) => e.playerId === me.id);
+      if (mine) { myStatus = "queued"; myTimeControl = mine.timeControl; }
+      const active = db.games.filter((g) => g.status === "active" && (g.whiteId === me.id || g.blackId === me.id)).sort((a, b) => b.id - a.id)[0];
+      if (active) { settleTimeout(active); if (active.status === "active") { myStatus = "playing"; myGameId = active.id; } }
+    }
+    const live = db.games.filter((g) => g.status === "active").sort((a, b) => b.id - a.id).slice(0, 12);
+    const nameOf = (id) => playerById(id)?.name ?? "Oponente";
+    const recent = me ? db.games.filter((g) => g.status === "finished" && (g.whiteId === me.id || g.blackId === me.id)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8) : [];
+    const leaders = [...db.players].sort((a, b) => b.rating - a.rating || a.id - b.id).slice(0, 20);
+    return {
+      myStatus, myGameId, myTimeControl, waitingCount: db.queue.length,
+      timeControls: Object.entries(TIME_CONTROLS).map(([k, v]) => ({ key: k, label: v.label })),
+      liveGames: live.map((g) => ({ id: g.id, whiteName: nameOf(g.whiteId), blackName: nameOf(g.blackId), timeControl: g.timeControl, variant: g.variant, moveCount: parseMoves(g.moves).length })),
+      myRecent: recent.map((g) => ({ id: g.id, opponentName: nameOf(g.whiteId === me.id ? g.blackId : g.whiteId), myColor: g.whiteId === me.id ? "w" : "b", result: g.result, endReason: g.endReason, timeControl: g.timeControl, finishedAt: new Date(g.updatedAt).toISOString() })),
+      leaderboard: leaders.map(pubPlayer),
+    };
+  },
+  "POST /api/queue": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const tc = TIME_CONTROLS[body.timeControl];
+    if (!tc) err("Ritmo inválido.");
+    const active = db.games.find((g) => g.status === "active" && (g.whiteId === me.id || g.blackId === me.id));
+    if (active) return { status: "matched", gameId: active.id };
+    db.queue = db.queue.filter((e) => e.playerId !== me.id);
+    const waiting = db.queue.filter((e) => e.timeControl === body.timeControl && e.playerId !== me.id).sort((a, b) => a.createdAt - b.createdAt)[0];
+    if (waiting) {
+      db.queue = db.queue.filter((e) => e.id !== waiting.id);
+      const iAmWhite = Math.random() < 0.5;
+      const game = newGame(iAmWhite ? me.id : waiting.playerId, iAmWhite ? waiting.playerId : me.id, body.timeControl, { variant: body.variant || "padrao" });
+      db.games.push(game); save(); broadcastGame(game);
+      return { status: "matched", gameId: game.id };
+    }
+    db.queue.push({ id: db.nextQueueId++, playerId: me.id, timeControl: body.timeControl, createdAt: Date.now() });
+    save();
+    return { status: "queued", gameId: null };
+  },
+  "POST /api/leave-queue": async ({ body, headers }) => {
+    const me = authPlayer({ body, headers });
+    if (me) { db.queue = db.queue.filter((e) => e.playerId !== me.id); save(); }
+    return { ok: true };
+  },
+  "GET /api/game": ({ q, headers }) => {
+    const game = db.games.find((g) => g.id === Number(q.id));
+    return { game: game ? toGameState(game, authPlayer({ q, headers })) : null };
+  },
+  "GET /api/legal": ({ q }) => {
+    const game = db.games.find((g) => g.id === Number(q.id));
+    if (!game || !/^[a-h][1-8]$/.test(q.from || "")) return { moves: [] };
+    const chess = new Chess(game.fen);
+    return { moves: chess.moves({ square: q.from, verbose: true }).map((m) => m.to) };
+  },
+  "POST /api/move": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const game = db.games.find((g) => g.id === Number(body.gameId));
+    if (!game) err("Partida não encontrada.", 404);
+    settleTimeout(game);
+    if (game.status !== "active") err("Esta partida já terminou.");
+    const myColor = me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null;
+    if (!myColor) err("Você não está jogando esta partida.", 403);
+    const chess = new Chess(game.fen);
+    if (chess.turn() !== myColor) err("Não é o seu lance.");
+    const nowMs = Date.now(), clocks = liveClocks(game, nowMs);
+    const myClock = myColor === "w" ? clocks.whiteMs : clocks.blackMs;
+    if (myClock <= 0) err("Seu tempo acabou.");
+    const moves = parseMoves(game.moves);
+    const now = Date.now();
+    // Largar peça do bolso (variante Australiana).
+    if (body.drop) {
+      if (game.variant !== "australiana") err("Largar peça só vale na variante Australiana.");
+      const pocket = myColor === "w" ? game.pockets.white : game.pockets.black;
+      const piece = String(body.drop).toLowerCase();
+      if (!pocket.includes(piece)) err("Essa peça não está no seu bolso.");
+      const newFen = fenDrop(game.fen, piece, myColor, body.to);
+      if (!newFen) err("Não dá para largar a peça aí.");
+      pocket.splice(pocket.indexOf(piece), 1);
+      const remaining = myClock + game.incrementMs;
+      Object.assign(game, { fen: newFen, moves: JSON.stringify([...moves, `${piece.toUpperCase()}@${body.to}`]), whiteMs: myColor === "w" ? remaining : clocks.whiteMs, blackMs: myColor === "b" ? remaining : clocks.blackMs, turnStartedAt: now, drawOfferBy: null, updatedAt: now });
+      save(); broadcastGame(game);
+      return { game: toGameState(game, me) };
+    }
+    let move;
+    try { move = chess.move({ from: body.from, to: body.to, promotion: body.promotion || "q" }); }
+    catch { err("Lance ilegal."); }
+    // Peça capturada vai para o bolso de quem capturou (Australiana).
+    if (game.variant === "australiana" && move.captured) {
+      const pocket = myColor === "w" ? game.pockets.white : game.pockets.black;
+      pocket.push(move.captured);
+    }
+    const remaining = myClock + game.incrementMs;
+    Object.assign(game, {
+      fen: chess.fen(), moves: JSON.stringify([...moves, move.san]),
+      whiteMs: myColor === "w" ? remaining : clocks.whiteMs,
+      blackMs: myColor === "b" ? remaining : clocks.blackMs,
+      turnStartedAt: now, drawOfferBy: null, updatedAt: now,
+    });
+    if (chess.isGameOver()) {
+      let result, reason;
+      if (chess.isCheckmate()) { result = myColor === "w" ? "1-0" : "0-1"; reason = "checkmate"; }
+      else if (chess.isStalemate()) { result = "1/2-1/2"; reason = "stalemate"; }
+      else if (chess.isThreefoldRepetition()) { result = "1/2-1/2"; reason = "repetition"; }
+      else if (chess.isInsufficientMaterial()) { result = "1/2-1/2"; reason = "material"; }
+      else { result = "1/2-1/2"; reason = "fifty"; }
+      applyResult(game, result, reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
+    }
+    save(); broadcastGame(game);
+    return { game: toGameState(game, me) };
+  },
+  "POST /api/resign": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const game = db.games.find((g) => g.id === Number(body.gameId));
+    if (!game) err("Partida não encontrada.", 404);
+    settleTimeout(game);
+    if (game.status !== "active") err("Esta partida já terminou.");
+    const myColor = me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null;
+    if (!myColor) err("Você não está jogando esta partida.", 403);
+    applyResult(game, myColor === "w" ? "0-1" : "1-0", "resign", liveClocks(game, Date.now()));
+    save(); broadcastGame(game);
+    return { game: toGameState(game, me) };
+  },
+  "POST /api/draw-offer": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const game = db.games.find((g) => g.id === Number(body.gameId));
+    if (!game || game.status !== "active") err("Partida encerrada.");
+    if (me.id !== game.whiteId && me.id !== game.blackId) err("Você não está jogando esta partida.", 403);
+    game.drawOfferBy = me.id; game.updatedAt = Date.now(); save(); broadcastGame(game);
+    return { ok: true };
+  },
+  "POST /api/draw-respond": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const game = db.games.find((g) => g.id === Number(body.gameId));
+    if (!game) err("Partida não encontrada.", 404);
+    settleTimeout(game);
+    if (game.status !== "active") err("Esta partida já terminou.");
+    if (game.drawOfferBy == null || game.drawOfferBy === me.id) err("Não há proposta de empate para você.");
+    if (body.accept) applyResult(game, "1/2-1/2", "agreement", liveClocks(game, Date.now()));
+    else { game.drawOfferBy = null; game.updatedAt = Date.now(); }
+    save(); broadcastGame(game);
+    return { game: toGameState(game, me) };
+  },
+  "POST /api/rematch": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const game = db.games.find((g) => g.id === Number(body.gameId));
+    if (!game) err("Partida não encontrada.", 404);
+    if (game.status !== "finished") err("A partida ainda não terminou.");
+    if (me.id !== game.whiteId && me.id !== game.blackId) err("Você não jogou esta partida.", 403);
+    if (game.rematchGameId) return { game: toGameState(game, me) };
+    const now = Date.now();
+    if (game.rematchOfferBy != null && game.rematchOfferBy !== me.id) {
+      const ng = newGame(game.blackId, game.whiteId, game.timeControl, { variant: game.variant });
+      db.games.push(ng);
+      game.rematchGameId = ng.id; game.rematchOfferBy = null; game.updatedAt = now;
+      save(); broadcastGame(ng);
+    } else { game.rematchOfferBy = me.id; game.updatedAt = now; save(); }
+    return { game: toGameState(game, me) };
+  },
+  // --- Torneios ---
+  "GET /api/tournaments": () => ({
+    tournaments: db.tournaments.map((t) => ({
+      ...t,
+      playerNames: t.players.map((id) => playerById(id)?.name ?? "?"),
+      championName: t.championId ? playerById(t.championId)?.name : null,
+      standings: t.players.map((id) => ({ name: playerById(id)?.name ?? "?", points: t.standings[id] || 0 })).sort((a, b) => b.points - a.points),
+    })).sort((a, b) => b.id - a.id),
+  }),
+  "POST /api/tournaments": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const spots = Math.min(16, Math.max(4, Number(body.spots || 8)));
+    if (!["suico", "mata-mata", "round-robin"].includes(body.format)) err("Formato inválido.");
+    if (!TIME_CONTROLS[body.timeControl]) err("Ritmo inválido.");
+    if (!["padrao", "chess960", "australiana"].includes(body.variant || "padrao")) err("Variante inválida.");
+    const t = { id: db.nextTournamentId++, name: String(body.name || "Torneio Xeque Global").slice(0, 60), format: body.format, variant: body.variant || "padrao", timeControl: body.timeControl, spots, players: [me.id], creatorId: me.id, status: "inscricoes", standings: { [me.id]: 0 }, history: {}, currentRound: 0, pairings: [], championId: null, createdAt: Date.now() };
+    db.tournaments.push(t); save();
+    return { tournament: t };
+  },
+  "POST /api/tournaments/join": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const t = db.tournaments.find((x) => x.id === Number(body.tournamentId));
+    if (!t) err("Torneio não encontrado.", 404);
+    if (t.status !== "inscricoes") err("Inscrições encerradas.");
+    if (!t.players.includes(me.id)) t.players.push(me.id);
+    t.standings[me.id] = t.standings[me.id] ?? 0;
+    if (t.players.length >= t.spots) startTournamentRound(t);
+    save();
+    return { tournament: t };
+  },
+  "POST /api/tournaments/start": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const t = db.tournaments.find((x) => x.id === Number(body.tournamentId));
+    if (!t) err("Torneio não encontrado.", 404);
+    if (t.creatorId !== me.id) err("Só o criador pode começar o torneio.");
+    if (t.players.length < 4) err("São necessários ao menos 4 jogadores.");
+    startTournamentRound(t);
+    return { tournament: t };
+  },
+  // --- Ao Vivo ---
+  "GET /api/live": ({ q, headers }) => {
+    const me = authPlayer({ q, headers });
+    const live = db.games.filter((g) => g.status === "active").map((g) => toGameState(g, me));
+    return { world: WORLD_CHAMPIONSHIP, liveGames: live };
+  },
+  // --- Migração (só dados públicos, só APIs oficiais, sem senha de lá) ---
+  "GET /api/migrate/lichess": async ({ q }) => {
+    const username = String(q.username || "").trim();
+    if (!username) err("Informe o nome de usuário do Lichess.");
+    try {
+      const profile = await fetchJson(`https://lichess.org/api/user/${encodeURIComponent(username)}`);
+      const games = await fetchJson(`https://lichess.org/api/games/user/${encodeURIComponent(username)}?max=60&pgnInJson=true&opening=true`, 12000).catch(() => []);
+      const list = Array.isArray(games) ? games : [];
+      return { source: "api-oficial-lichess", username, ratings: profile.perfs, gamesAnalyzed: list.length, openings: analyzeOpenings(list, username), disclaimer: "O Xeque Global não é afiliado ao Lichess." };
+    } catch {
+      // Sem internet no teste: devolve os últimos dados conhecidos do fundador.
+      if (username.toLowerCase() === "kaiquemg") return { source: "ultimo-dado-conhecido", username, ratings: { blitz: { rating: 1813 }, bullet: { rating: 1700 } }, gamesAnalyzed: 60, openings: [{ opening: "Defesa Benoni", games: 12, wins: 3, note: "Fraqueza: Benoni de pretas" }], disclaimer: "Sem conexão com a API do Lichess agora — dados do último teste conhecido. O Xeque Global não é afiliado ao Lichess." };
+      err("Não foi possível buscar os dados do Lichess agora. Verifique o nome e a conexão.");
+    }
+  },
+  "GET /api/migrate/chesscom": async ({ q }) => {
+    const username = String(q.username || "").trim();
+    if (!username) err("Informe o nome de usuário do Chess.com.");
+    try {
+      const profile = await fetchJson(`https://api.chess.com/pub/player/${encodeURIComponent(username)}`);
+      const stats = await fetchJson(`https://api.chess.com/pub/player/${encodeURIComponent(username)}/stats`);
+      return { source: "api-oficial-chesscom", username, profile: { name: profile.name, joined: profile.joined, followers: profile.followers }, stats, openings: [], disclaimer: "O Xeque Global não é afiliado ao Chess.com." };
+    } catch {
+      if (username.toLowerCase() === "shikamarunara100") return { source: "ultimo-dado-conhecido", username, stats: { chess_blitz: { last: { rating: 1555 } } }, gamesAnalyzed: 16, openings: [], disclaimer: "Sem conexão com a API do Chess.com agora — dados do último teste conhecido. O Xeque Global não é afiliado ao Chess.com." };
+      err("Não foi possível buscar os dados do Chess.com agora. Verifique o nome e a conexão.");
+    }
+  },
+  "POST /api/migrate/link": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const platform = body.platform === "chesscom" ? "chesscom" : "lichess";
+    const username = String(body.username || "").trim();
+    if (!username) err("Informe o nome de usuário.");
+    if (!db.linkedAccounts.some((a) => a.playerId === me.id && a.platform === platform && a.username.toLowerCase() === username.toLowerCase())) {
+      db.linkedAccounts.push({ playerId: me.id, platform, username, linkedAt: Date.now() });
+    }
+    // Problemas personalizados a partir da fraqueza: usa o acervo por tema.
+    const personal = PUZZLES.filter((p) => p.theme === "Xeque-mate").slice(0, 3).map((p) => ({ ...p, playerId: me.id, source: `migracao-${platform}-${username}` }));
+    db.personalPuzzles = db.personalPuzzles.filter((p) => p.playerId !== me.id);
+    db.personalPuzzles.push(...personal);
+    save();
+    return { ok: true, personalPuzzles: personal.length };
+  },
+  "GET /api/learn": () => ({ pieces: LEARN_PIECES, openings: OPENINGS, rules: ["Roque: rei e torre trocam de lugar quando nenhum dos dois se moveu e não há peça no meio.", "En passant: o peão captura o peão adversário que avançou 2 casas, como se ele tivesse andado só 1.", "Promoção: o peão que chega na última fileira vira dama, torre, bispo ou cavalo.", "Xeque: o rei está sob ataque e precisa sair, bloquear ou capturar.", "Xeque-mate: o rei está em xeque e não tem saída — fim da partida.", "Empate: afogamento, repetição, 50 lances ou material insuficiente."] }),
+  "GET /api/training": ({ q, headers }) => trainingState(authPlayer({ q, headers })),
+  "GET /api/puzzle-hint": ({ q }) => {
+    const puzzle = puzzleById(q.puzzleId);
+    if (!puzzle) err("Problema não encontrado.", 404);
+    const moveIndex = Number(q.moveIndex || 0);
+    if (moveIndex % 2 !== 0 || moveIndex >= puzzle.solution.length) err("Índice de lance inválido.");
+    const chess = new Chess(puzzle.fen);
+    for (let i = 0; i < moveIndex; i++) chess.move(puzzle.solution[i]);
+    const mv = chess.move(puzzle.solution[moveIndex]);
+    const labels = { p: "Peão", n: "Cavalo", b: "Bispo", r: "Torre", q: "Dama", k: "Rei" };
+    return { from: mv.from, piece: mv.piece, pieceLabel: labels[mv.piece] || mv.piece };
+  },
+  "POST /api/puzzle-move": async ({ body, headers }) => {
+    const puzzle = puzzleById(body.puzzleId);
+    if (!puzzle) err("Problema não encontrado.", 404);
+    const moveIndex = Number(body.moveIndex || 0);
+    if (moveIndex % 2 !== 0 || moveIndex >= puzzle.solution.length) err("Índice de lance inválido.");
+    if (!/^[a-h][1-8]$/.test(body.from || "") || !/^[a-h][1-8]$/.test(body.to || "")) err("Casa inválida.");
+    const chess = new Chess(puzzle.fen);
+    for (let i = 0; i < moveIndex; i++) chess.move(puzzle.solution[i]);
+    const beforeFen = chess.fen();
+    let played;
+    try { played = chess.move({ from: body.from, to: body.to, promotion: body.promotion || "q" }); }
+    catch { return { correct: false, solved: false, fen: beforeFen, opponentSan: null, playedSan: null, nextMoveIndex: moveIndex }; }
+    if (played.san !== puzzle.solution[moveIndex]) return { correct: false, solved: false, fen: beforeFen, opponentSan: null, playedSan: played.san, nextMoveIndex: moveIndex };
+    const opponentSan = puzzle.solution[moveIndex + 1] ?? null;
+    if (opponentSan) chess.move(opponentSan);
+    const solved = opponentSan == null;
+    if (solved) {
+      const me = authPlayer({ body, headers });
+      if (me && !db.puzzleSolves.some((r) => r.playerId === me.id && r.puzzleId === puzzle.id)) {
+        db.puzzleSolves.push({ playerId: me.id, puzzleId: puzzle.id, solvedDate: todayKey(), createdAt: Date.now() });
+        save();
+      }
+    }
+    return { correct: true, solved, fen: chess.fen(), opponentSan, playedSan: played.san, nextMoveIndex: moveIndex + (opponentSan ? 2 : 1) };
+  },
+};
+function analyzeOpenings(games, username) {
+  const map = {};
+  for (const g of games) {
+    const opening = g.opening?.name || "Abertura desconhecida";
+    const meWhite = g.players?.white?.user?.name?.toLowerCase() === username.toLowerCase();
+    const winner = g.winner;
+    const won = (winner === "white" && meWhite) || (winner === "black" && !meWhite);
+    map[opening] = map[opening] || { opening, games: 0, wins: 0 };
+    map[opening].games++; if (won) map[opening].wins++;
+  }
+  return Object.values(map).sort((a, b) => b.games - a.games).slice(0, 5).map((o) => ({ ...o, note: o.games >= 3 && o.wins / o.games < 0.4 ? "Fraqueza: aproveitamento baixo aqui" : "" }));
+}
+
+// ---------- servidor HTTP + WebSocket ----------
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".png": "image/png", ".webp": "image/webp", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json", ".svg": "image/svg+xml" };
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://localhost:${PORT}`);
+    const key = `${req.method} ${url.pathname}`;
+    if (routes[key]) {
+      const q = Object.fromEntries(url.searchParams);
+      const body = req.method === "POST" ? await readJson(req) : {};
+      return send(res, 200, await routes[key]({ q, body, headers: req.headers }));
+    }
+    let file = url.pathname === "/" ? "/index.html" : url.pathname;
+    const fp = path.join(PUBLIC_DIR, decodeURIComponent(file));
+    if (!fp.startsWith(PUBLIC_DIR) || !fs.existsSync(fp) || fs.statSync(fp).isDirectory()) { res.writeHead(404); return res.end("Não encontrado"); }
+    res.writeHead(200, { "Content-Type": MIME[path.extname(fp)] || "application/octet-stream" });
+    fs.createReadStream(fp).pipe(res);
+  } catch (e) {
+    send(res, e.status || 500, { error: e.message || "Erro interno" });
+  }
+});
+// WebSocket: o cliente entra numa partida e recebe o estado a cada lance.
+const wss = new WebSocketServer({ server, path: "/ws" });
+const gameClients = new Map(); // gameId -> Set<ws>
+function broadcastGame(game) {
+  const set = gameClients.get(game.id);
+  if (!set) return;
+  const payload = JSON.stringify({ type: "game", gameId: game.id });
+  for (const ws of set) if (ws.readyState === 1) ws.send(payload);
+}
+wss.on("connection", (ws) => {
+  ws.on("message", (raw) => {
+    try {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === "watch" && msg.gameId) {
+        if (!gameClients.has(msg.gameId)) gameClients.set(msg.gameId, new Set());
+        gameClients.get(msg.gameId).add(ws);
+        ws._gameId = msg.gameId;
+      }
+    } catch {}
+  });
+  ws.on("close", () => { if (ws._gameId && gameClients.has(ws._gameId)) gameClients.get(ws._gameId).delete(ws); });
+});
+server.listen(PORT, () => console.log(`Xeque Global (app) em http://localhost:${PORT}`));

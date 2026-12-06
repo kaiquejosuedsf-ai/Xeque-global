@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#161512">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Xeque Global">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="icon" href="/icons/icon-192.png">
+<title>Xeque Global — Xadrez online</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#161512;color:#ededed;margin:0;padding:14px;max-width:720px}
+  h1{font-size:22px;margin:4px 0 10px} h2{font-size:17px;margin:16px 0 8px} h3{font-size:15px;margin:12px 0 6px}
+  button{background:#7fa650;color:#fff;border:0;border-radius:6px;padding:9px 14px;font-size:15px;cursor:pointer;margin:3px}
+  button:disabled{opacity:.45;cursor:default} button.sec{background:#3d3a37}
+  input,select{background:#262421;color:#ededed;border:1px solid #555;border-radius:6px;padding:9px;font-size:15px;margin:3px}
+  .card{background:#262421;border-radius:10px;padding:14px;margin:10px 0}
+  .board{display:grid;grid-template-columns:repeat(8,1fr);width:min(92vw,480px);aspect-ratio:1;border:2px solid #444;margin:10px 0}
+  .sq{display:flex;align-items:center;justify-content:center;font-size:clamp(24px,7vw,42px);cursor:pointer;user-select:none}
+  .light{background:#f0d9b5}.dark{background:#b58863}
+  .sq.sel{outline:3px solid #7fa650;outline-offset:-3px}
+  .sq.legal{box-shadow:inset 0 0 0 3px rgba(127,166,80,.9)}
+  .w{color:#fff;text-shadow:0 2px 3px #000}.b{color:#111;text-shadow:0 1px 2px #888}
+  .clocks{display:flex;gap:10px;font-size:17px;font-weight:700;flex-wrap:wrap}
+  .clock{background:#161512;padding:8px 12px;border-radius:8px}
+  .clock.low{color:#ff6b6b}.clock.turn{outline:2px solid #7fa650}
+  .moves{font-size:14px;line-height:1.7;word-spacing:4px}
+  .muted{color:#aaa;font-size:14px} .err{color:#ff8080} .ok{color:#8fce6e}
+  table{border-collapse:collapse;width:100%} td,th{padding:5px 6px;border-bottom:1px solid #3a3733;text-align:left;font-size:14px}
+  .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .badge{display:inline-block;background:#8a6d1f;color:#fff;font-weight:700;font-size:12px;border-radius:6px;padding:2px 7px;margin-left:4px}
+  .tabs{display:flex;gap:6px;margin:10px 0;flex-wrap:wrap}
+  .tabs button.sec.on{background:#7fa650}
+  .diff-facil{color:#8fce6e}.diff-medio{color:#e8c15a}.diff-dificil{color:#ff8080}
+  .pw{position:relative;display:inline-block}.pw button{position:absolute;right:2px;top:2px;background:transparent;font-size:16px;padding:6px}
+  .eye{cursor:pointer}
+</style>
+</head>
+<body>
+<h1>♞ Xeque Global</h1>
+<p class="muted" id="installRow">App instalável (PWA) — no celular, use “Adicionar à tela inicial”. <button class="sec" id="installBtn" style="display:none">Instalar app</button></p>
+<div id="app"><p class="muted">Carregando…</p></div>
+<script>
+const PIECES={K:'♔',Q:'♕',R:'♖',B:'♗',N:'♘',P:'♙',k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
+let guestId=localStorage.getItem('xadrez-online-guest-id');
+if(!guestId){guestId='g-'+Math.random().toString(36).slice(2,12)+Date.now().toString(36);localStorage.setItem('xadrez-online-guest-id',guestId);}
+let token=localStorage.getItem('xg-token')||'';
+let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], fetchedAt=0;
+let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
+let learn=null, tournaments=[], liveData=null, authMode='login', authMsg='';
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const headers=()=>({'Content-Type':'application/json', ...(token?{Authorization:'Bearer '+token}:{})});
+const api=async(p,o={})=>{const r=await fetch(p,{headers:headers(),...o});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Erro');return j;};
+const post=(p,b)=>api(p,{method:'POST',body:JSON.stringify({...b,guestId,token})});
+const fmt=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+function fenBoard(fen){const rows=fen.split(' ')[0].split('/');const b=[];for(const r of rows){const row=[];for(const c of r){if(/\d/.test(c))for(let i=0;i<+c;i++)row.push(null);else row.push(c);}b.push(row);}return b;}
+function sqName(r,c){return 'abcdefgh'[c]+(8-r);}
+function clocksNow(){if(!game)return{whiteMs:0,blackMs:0};const el=Date.now()-fetchedAt;if(game.status!=='active'||!game.moves.length)return{whiteMs:game.whiteMs,blackMs:game.blackMs};return game.turn==='w'?{whiteMs:Math.max(0,game.whiteMs-el),blackMs:game.blackMs}:{whiteMs:game.whiteMs,blackMs:Math.max(0,game.blackMs-el)};}
+function eyeBtn(id){return `<button type="button" class="eye" data-eye="${id}" title="Mostrar/ocultar senha">👁️</button>`;}
+function bindEyes(root=document){root.querySelectorAll('[data-eye]').forEach(b=>b.onclick=()=>{const i=document.getElementById(b.dataset.eye);if(i)i.type=i.type==='password'?'text':'password';});}
+async function loadMe(){try{const r=await api('/api/me?guestId='+guestId);profile=r.profile;}catch{profile=null;}}
+async function refreshLobby(){try{lobby=await api('/api/lobby?guestId='+guestId);if(lobby.myStatus==='playing'&&lobby.myGameId){openGame(lobby.myGameId);return;}if(!gameId&&view==='jogar')render();}catch(e){}}
+async function refreshGame(){if(!gameId)return;try{const r=await api('/api/game?id='+gameId+'&guestId='+guestId);if(!r.game){gameId=null;render();return;}game=r.game;fetchedAt=Date.now();render();}catch(e){}}
+let ws=null;
+function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=()=>refreshGame();}catch{}}
+function tabsHtml(){
+  const t=[['jogar','🎯 Jogar'],['treino','🧩 Treino'],['torneios','🏆 Torneios'],['aovivo','📺 Ao Vivo'],['migrar','🔄 Migrar'],['perfil','👤 Perfil']];
+  return `<div class="tabs">${t.map(([k,l])=>`<button class="${view===k?'':'sec'} ${view===k?'on':''}" data-view="${k}">${l}</button>`).join('')}</div>`;
+}
+function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();render();});}
+function render(){
+  const app=$('#app');
+  if(gameId&&game){renderGame(app);return;}
+  if(!profile){renderAuth(app);return;}
+  let h=tabsHtml();
+  if(view==='treino')return renderTraining(app,h);
+  if(view==='torneios')return renderTournaments(app,h);
+  if(view==='aovivo')return renderLive(app,h);
+  if(view==='migrar')return renderMigrate(app,h);
+  if(view==='perfil')return renderProfile(app,h);
+  // Jogar
+  h+=`<div class="card"><b>${esc(profile.name)}</b> <span class="badge">${esc(profile.title?.label||'')}</span> ${profile.title?.founder?'· Fundador':''} · Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D</div>`;
+  h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao">Padrão</option><option value="chess960">Chess960</option><option value="australiana">Australiana</option></select></label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${lobby.myTimeControl}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
+  if(lobby){
+    if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${g.timeControl} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
+    if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.timeControl}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
+    if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500. Kaique, fundador, tem 2500 de Elo.</p></div>`;
+  }
+  app.innerHTML=h; bindTabs(); bindEyes();
+  const qb=$('#queueBtn'); if(qb) qb.onclick=async()=>{try{const r=await post('/api/queue',{timeControl:$('#tcSel').value,variant:$('#varSel').value});if(r.status==='matched')openGame(r.gameId);else refreshLobby();}catch(e){$('#msg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  const lq=$('#leaveQ'); if(lq) lq.onclick=async()=>{await post('/api/leave-queue',{});refreshLobby();};
+  document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
+}
+function renderAuth(app){
+  let h=`<div class="card"><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
+  h+=`<div class="row"><button class="${authMode==='login'?'':'sec'}" data-auth="login">Entrar</button><button class="${authMode==='register'?'':'sec'}" data-auth="register">Criar conta</button><button class="sec" data-auth="recover">Esqueci a senha</button></div>`;
+  if(authMode==='recover'){
+    h+=`<p class="muted">Use o código de recuperação de uso único que você gerou no Perfil enquanto estava logado. A senha nova não apaga seu perfil nem seu Elo.</p><input id="u" placeholder="Nome de usuário"><span class="pw"><input id="code" placeholder="Código de recuperação (6 dígitos)"><span id="eyeCode"></span></span><span class="pw"><input type="password" id="pw2" placeholder="Nova senha">${eyeBtn('pw2')}</span><button id="doAuth">Criar nova senha</button>`;
+  } else {
+    h+=`<input id="u" placeholder="Nome de usuário" maxlength="24">${authMode==='register'?'<input id="ct" placeholder="País (ex.: Brasil)">':''}<span class="pw"><input type="password" id="pw" placeholder="Senha">${eyeBtn('pw')}</span><button id="doAuth">${authMode==='login'?'Entrar':'Criar conta'}</button>`;
+  }
+  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p></div>`;
+  app.innerHTML=h; bindEyes();
+  document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>{authMode=b.dataset.auth;authMsg='';render();});
+  $('#doAuth').onclick=async()=>{
+    try{
+      let r;
+      if(authMode==='login') r=await post('/api/login',{username:$('#u').value,password:$('#pw').value});
+      else if(authMode==='register') r=await post('/api/register',{username:$('#u').value,password:$('#pw').value,country:$('#ct')?.value||''});
+      else r=await post('/api/recover',{username:$('#u').value,code:$('#code').value,newPassword:$('#pw2').value});
+      token=r.token; localStorage.setItem('xg-token',token); profile=r.profile; authMsg=''; view='jogar'; render(); refreshLobby();
+    }catch(e){authMsg=e.message;render();}
+  };
+}
+async function loadTraining(){try{training=await api('/api/training?guestId='+guestId);}catch{training=null;} if(!learn){try{learn=await api('/api/learn');}catch{}}}
+async function loadTournaments(){try{tournaments=(await api('/api/tournaments')).tournaments;}catch{tournaments=[];}}
+async function loadLive(){try{liveData=await api('/api/live?guestId='+guestId);}catch{liveData=null;}}
+function puzzleRow(p){const d=p.difficulty==='facil'?'Fácil':p.difficulty==='medio'?'Médio':'Difícil';return `<div class="row"><button data-puzzle="${p.id}">${p.solved?'✓ ':''}${esc(p.title)}</button><span class="muted">${esc(p.theme)} · <span class="diff-${p.difficulty}">${d}</span> · ${esc(p.goal)}</span></div>`;}
+function renderTraining(app,h){
+  h+=`<div class="tabs">${[['problemas','🧩 Problemas'],['aprender','📖 Aprender a Jogar'],['aberturas','♟️ Aberturas']].map(([k,l])=>`<button class="${subTreino===k?'':'sec'}" data-sub="${k}">${l}</button>`).join('')}</div>`;
+  if(puzzle){
+    const b=fenBoard(puzzleFen);
+    h+=`<div class="card"><h2>${puzzle.solved?'✓ ':''}${esc(puzzle.title)}</h2><p class="muted">${esc(puzzle.theme)} · ${esc(puzzle.goal)}</p><div class="board">`;
+    for(let r=0;r<8;r++)for(let c=0;c<8;c++){const sq=sqName(r,c);const pc=b[r][c];h+=`<div class="sq ${(r+c)%2===0?'light':'dark'} ${pc?(pc===pc.toUpperCase()?'w':'b'):''} ${puzzleSelected===sq?'sel':''}" data-psq="${sq}">${pc?PIECES[pc]:''}</div>`;}
+    h+=`</div><p>${puzzleMsg||'Clique numa peça e depois na casa de destino.'}</p><div class="row"><button id="hintBtn">💡 Dica</button><button class="sec" id="restartPuzzle">Recomeçar</button><button class="sec" id="backTraining">← Treino</button></div></div>`;
+    app.innerHTML=h; bindTabs(); document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;puzzle=null;render();});
+    document.querySelectorAll('[data-psq]').forEach(el=>el.onclick=()=>onPuzzleSquare(el.dataset.psq));
+    $('#hintBtn').onclick=async()=>{try{const r=await api(`/api/puzzle-hint?puzzleId=${puzzle.id}&moveIndex=${puzzleMoveIndex}`);puzzleMsg=`Dica: mova ${r.pieceLabel} da casa ${r.from}.`;render();}catch{puzzleMsg='Não foi possível mostrar a dica.';render();}};
+    $('#restartPuzzle').onclick=()=>{puzzleFen=puzzle.fen;puzzleMoveIndex=0;puzzleSelected=null;puzzleMsg='';render();};
+    $('#backTraining').onclick=()=>{puzzle=null;loadTraining().then(render);};
+    return;
+  }
+  if(subTreino==='aprender'){
+    h+=`<div class="card"><h2>Aprender a Jogar</h2><p class="muted">Toque numa peça para ver como ela anda no tabuleiro.</p>${(learn?.pieces||[]).map(p=>`<div class="row"><button data-piece="${p.piece}">${PIECES[p.piece]} ${esc(p.name)}</button><span class="muted">${esc(p.moves)}</span></div>`).join('')}<h3>Regras especiais</h3>${(learn?.rules||[]).map(r=>`<p>• ${esc(r)}</p>`).join('')}</div>`;
+    app.innerHTML=h; bindTabs(); document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;render();}); return;
+  }
+  if(subTreino==='aberturas'){
+    h+=`<div class="card"><h2>Aberturas</h2>${(learn?.openings||[]).map(o=>`<div class="card"><b>${esc(o.name)}</b><p class="muted">${esc(o.idea)}</p><p>Lances: ${o.moves.join(' ')}</p><p class="muted">⚠️ ${esc(o.trap)}</p></div>`).join('')}</div>`;
+    app.innerHTML=h; bindTabs(); document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;render();}); return;
+  }
+  if(!training){h+=`<div class="card"><p class="muted">Carregando problemas…</p></div>`;app.innerHTML=h;bindTabs();return;}
+  h+=`<div class="card"><h2>Problemas de hoje (${training.dateKey})</h2><p class="muted">Resolvidos hoje: ${training.solvedTodayCount}/5 · Total: ${training.totalSolved}/12</p>${training.daily.map(puzzleRow).join('')}</div>`;
+  if(training.personal?.length)h+=`<div class="card"><h2>Seus problemas personalizados</h2><p class="muted">Gerados a partir das suas contas vinculadas (Lichess/Chess.com).</p>${training.personal.map(p=>`<div class="row"><button data-puzzle="${p.id}">${esc(p.title)}</button><span class="muted">${esc(p.source||'')}</span></div>`).join('')}</div>`;
+  h+=`<div class="card"><h2>Acervo completo</h2>${training.catalog.map(puzzleRow).join('')}</div>`;
+  app.innerHTML=h; bindTabs(); document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;render();});
+  document.querySelectorAll('[data-puzzle]').forEach(b=>b.onclick=()=>{const p=[...training.daily,...training.catalog,...(training.personal||[])].find(x=>x.id===b.dataset.puzzle);if(!p)return;puzzle=p;puzzleFen=p.fen;puzzleMoveIndex=0;puzzleSelected=null;puzzleMsg='';render();});
+}
+async function onPuzzleSquare(sq){
+  if(!puzzle)return;
+  if(puzzleSelected){
+    const from=puzzleSelected,to=sq;puzzleSelected=null;
+    try{
+      const r=await post('/api/puzzle-move',{puzzleId:puzzle.id,moveIndex:puzzleMoveIndex,from,to});
+      if(!r.correct){puzzleMsg=r.playedSan?`Lance ${r.playedSan} não é a solução. Tente de novo.`:'Lance inválido. Tente de novo.';render();return;}
+      puzzleFen=r.fen;puzzleMoveIndex=r.nextMoveIndex;
+      puzzleMsg=r.solved?'🎉 Problema resolvido!':`Correto! ${r.playedSan}${r.opponentSan?` — o adversário responde ${r.opponentSan}`:''}. Continue.`;
+      if(r.solved){puzzle.solved=true;await loadTraining();}
+      render();
+    }catch(e){puzzleMsg=esc(e.message);render();}
+    return;
+  }
+  puzzleSelected=sq;render();
+}
+function renderTournaments(app,h){
+  h+=`<div class="card"><h2>Criar torneio</h2><input id="tname" placeholder="Nome do torneio" maxlength="60"><select id="tfmt"><option value="suico">Suíço</option><option value="mata-mata">Mata-mata</option><option value="round-robin">Todos contra todos</option></select><select id="tvar"><option value="padrao">Padrão</option><option value="chess960">Chess960</option><option value="australiana">Australiana</option></select><select id="ttc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select><select id="tspots"><option>4</option><option selected>8</option><option>16</option></select><button id="createT">Criar</button><span id="tmsg"></span></div>`;
+  h+=tournaments.map(t=>`<div class="card"><b>${esc(t.name)}</b> <span class="muted">${t.format} · ${t.variant} · ${t.timeControl} · ${t.players.length}/${t.spots} · ${t.status}</span>${t.championName?`<p>🏆 Campeão: <b>${esc(t.championName)}</b></p>`:''}<p class="muted">Classificação: ${t.standings.map(s=>`${esc(s.name)} ${s.points}`).join(' · ')||'—'}</p><div class="row"><button class="sec" data-join="${t.id}">Participar</button><button class="sec" data-start="${t.id}">Começar (criador)</button></div>${(t.pairings||[]).map(p=>`<p class="muted">Rodada ${t.currentRound}: ${esc(p.whiteName||'')} x ${esc(p.blackName||'')} ${p.gameId?`<button class="sec" data-watch="${p.gameId}">Ver</button>`:''}</p>`).join('')}</div>`).join('')||'<div class="card"><p class="muted">Nenhum torneio ainda. Crie o primeiro!</p></div>';
+  app.innerHTML=h; bindTabs();
+  $('#createT').onclick=async()=>{try{await post('/api/tournaments',{name:$('#tname').value,format:$('#tfmt').value,variant:$('#tvar').value,timeControl:$('#ttc').value,spots:+$('#tspots').value});await loadTournaments();render();}catch(e){$('#tmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  document.querySelectorAll('[data-join]').forEach(b=>b.onclick=async()=>{try{await post('/api/tournaments/join',{tournamentId:+b.dataset.join});await loadTournaments();render();}catch(e){alert(e.message);}});
+  document.querySelectorAll('[data-start]').forEach(b=>b.onclick=async()=>{try{await post('/api/tournaments/start',{tournamentId:+b.dataset.start});await loadTournaments();render();}catch(e){alert(e.message);}});
+  document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
+}
+function renderLive(app,h){
+  const w=liveData?.world;
+  h+=`<div class="card"><h2>🏆 ${esc(w?.event||'Mundial')}</h2><p><b>${esc(w?.players?.[0]||'Gukesh')}</b> ${w?.score?.Gukesh??'–'} x ${w?.score?.Sindarov??'–'} <b>${esc(w?.players?.[1]||'Sindarov')}</b></p><p class="muted">${esc(w?.place||'')} · ${w?.gamesPlayed||0} partidas · Próxima: ${esc(w?.nextGame||'')}</p><p class="muted">Fonte: ${esc(w?.source||'')}</p><p class="muted">Resultados: ${(w?.results||[]).join(' · ')}</p></div>`;
+  h+=`<div class="card"><h2>Partidas ao vivo do Xeque Global</h2>${(liveData?.liveGames||[]).map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.white.name)} x ${esc(g.black.name)}</button><span class="muted">${g.timeControl} · ${g.moves.length} lances</span></div>`).join('')||'<p class="muted">Nenhuma partida ao vivo agora.</p>'}</div>`;
+  app.innerHTML=h; bindTabs();
+  document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
+}
+function renderMigrate(app,h){
+  h+=`<div class="card"><h2>🔄 Migrar conta</h2><p class="muted">Vincule sua conta do Lichess ou do Chess.com só com o nome de usuário — sem senha de lá. O Xeque Global <b>não é afiliado</b> ao Lichess nem ao Chess.com, e a migração não transfere a conta nem o rating oficial: ela importa dados públicos (rating, partidas, aberturas) e cria problemas de treino nas suas fraquezas.</p>
+  <div class="row"><select id="mpl"><option value="lichess">Lichess</option><option value="chesscom">Chess.com</option></select><input id="muser" placeholder="Nome de usuário"><button id="mfetch">Buscar dados</button><button class="sec" id="mlink">Vincular à minha conta</button></div><div id="mout"></div></div>`;
+  app.innerHTML=h; bindTabs();
+  $('#mfetch').onclick=async()=>{const out=$('#mout');out.innerHTML='<p class="muted">Buscando…</p>';try{const pl=$('#mpl').value;const r=await api(`/api/migrate/${pl}?username=${encodeURIComponent($('#muser').value)}`);out.innerHTML=`<pre>${esc(JSON.stringify(r,null,2))}</pre>`;}catch(e){out.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  $('#mlink').onclick=async()=>{try{const r=await post('/api/migrate/link',{platform:$('#mpl').value,username:$('#muser').value});$('#mout').innerHTML=`<span class="ok">Conta vinculada! ${r.personalPuzzles} problemas personalizados criados no Treino.</span>`;}catch(e){$('#mout').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+}
+function renderProfile(app,h){
+  h+=`<div class="card"><h2>👤 ${esc(profile.name)}</h2><p>Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D · ${esc(profile.country||'')}</p>
+  <h3>Trocar senha</h3><span class="pw"><input type="password" id="curpw" placeholder="Senha atual">${eyeBtn('curpw')}</span><span class="pw"><input type="password" id="newpw" placeholder="Nova senha">${eyeBtn('newpw')}</span><button id="chgPw">Trocar senha</button><span id="pwmsg"></span>
+  <h3>Código de recuperação</h3><p class="muted">Gere um código de uso único e guarde num lugar seguro. É ele que permite criar uma nova senha se você esquecer a atual.</p><button id="genCode">Gerar código de recuperação</button><p id="codemsg"></p>
+  <div class="row"><button class="sec" id="logoutBtn">Sair da conta</button></div></div>`;
+  app.innerHTML=h; bindTabs(); bindEyes();
+  $('#chgPw').onclick=async()=>{try{const r=await post('/api/change-password',{currentPassword:$('#curpw').value,newPassword:$('#newpw').value});token=r.token;localStorage.setItem('xg-token',token);$('#pwmsg').innerHTML='<span class="ok">Senha trocada!</span>';}catch(e){$('#pwmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  $('#genCode').onclick=async()=>{try{const r=await post('/api/recovery-code',{});$('#codemsg').innerHTML=`<b>Código: ${r.code}</b> — ${esc(r.warning)}`;}catch(e){$('#codemsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  $('#logoutBtn').onclick=async()=>{await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';render();};
+}
+function renderGame(app){
+  const c=clocksNow();const b=fenBoard(game.fen);
+  const me=game.myColor;const myTurn=game.status==='active'&&me&&game.turn===me;
+  const resultTxt=game.status==='finished'?(game.result==='1-0'?'Brancas venceram':game.result==='0-1'?'Pretas venceram':'Empate')+' ('+(game.endReason||'')+')':'';
+  let h=`<div class="card"><div class="clocks">
+    <span class="clock ${game.turn==='b'&&game.status==='active'?'turn':''} ${c.blackMs<30000?'low':''}">♚ ${esc(game.black.name)} (${game.black.rating}) — ${fmt(c.blackMs)}</span>
+    <span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span></div>
+  <p class="muted">${game.timeControl} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>
+  <div class="board">`;
+  for(let r=0;r<8;r++)for(let col=0;col<8;col++){
+    const sq=sqName(r,col);const p=b[r][col];
+    h+=`<div class="sq ${(r+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''} ${selected===sq?'sel':''} ${legal.includes(sq)?'legal':''}" data-sq="${sq}">${p?PIECES[p]:''}</div>`;
+  }
+  h+=`</div><p class="moves">${game.moves.map((m,i)=>(i%2===0?(Math.floor(i/2)+1)+'. ':'')+m).join(' ')||'Sem lances ainda.'}</p>`;
+  if(game.variant==='australiana')h+=`<p class="muted">Bolso — Brancas: ${game.pockets.white.join(', ')||'vazio'} · Pretas: ${game.pockets.black.join(', ')||'vazio'} — para largar uma peça, toque nela no bolso e depois numa casa vazia.</p><div class="row">${(me==='w'?game.pockets.white:me==='b'?game.pockets.black:[]).map(p=>`<button data-drop="${p}">${PIECES[me==='w'?p.toUpperCase():p.toLowerCase()]}</button>`).join('')}</div>`;
+  h+=`<div class="row">`;
+  if(game.status==='active'&&me){
+    h+=`<button id="drawBtn">Propor empate</button><button class="sec" id="resignBtn">Desistir</button>`;
+    if(game.drawOfferForMe)h+=`<button id="accDraw">Aceitar empate</button><button class="sec" id="decDraw">Recusar empate</button>`;
+  }
+  if(game.status==='finished'&&me){
+    h+=`<button id="rematchBtn">Pedir revanche</button>`;
+    if(game.rematchGameId)h+=`<button id="goRematch">Ir para a revanche</button>`;
+  }
+  h+=`<button class="sec" id="backBtn">Voltar ao lobby</button></div><span id="msg"></span></div>`;
+  app.innerHTML=h;
+  document.querySelectorAll('.sq').forEach(el=>el.onclick=()=>onSquare(el.dataset.sq));
+  document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});
+  const db=$('#drawBtn');if(db)db.onclick=async()=>{await post('/api/draw-offer',{gameId});refreshGame();};
+  const rb=$('#resignBtn');if(rb)rb.onclick=async()=>{if(confirm('Desistir da partida?')){await post('/api/resign',{gameId});refreshGame();}};
+  const ad=$('#accDraw');if(ad)ad.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:true});refreshGame();};
+  const dd=$('#decDraw');if(dd)dd.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:false});refreshGame();};
+  const rm=$('#rematchBtn');if(rm)rm.onclick=async()=>{const r=await post('/api/rematch',{gameId});game=r.game;if(game.rematchGameId)openGame(game.rematchGameId);else refreshGame();};
+  const gr=$('#goRematch');if(gr)gr.onclick=()=>openGame(game.rematchGameId);
+  $('#backBtn').onclick=()=>{gameId=null;game=null;selected=null;render();refreshLobby();};
+}
+async function onSquare(sq){
+  if(!game||game.status!=='active'||!game.myColor||game.turn!==game.myColor)return;
+  if(selected&&selected.startsWith('drop:')){
+    const piece=selected.slice(5);selected=null;
+    try{const r=await post('/api/move',{gameId,drop:piece,to:sq});game=r.game;fetchedAt=Date.now();render();}catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}
+    return;
+  }
+  if(selected&&legal.includes(sq)){
+    const from=selected,to=sq;selected=null;legal=[];
+    let promotion;const piece=fenBoard(game.fen)[8-(+from[1])]['abcdefgh'.indexOf(from[0])];
+    if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
+    try{const r=await post('/api/move',{gameId,from,to,promotion});game=r.game;fetchedAt=Date.now();render();}
+    catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}
+    return;
+  }
+  selected=sq;
+  try{const r=await api(`/api/legal?id=${gameId}&from=${sq}`);legal=r.moves;}catch{legal=[];}
+  render();
+}
+function openGame(id){gameId=id;game=null;selected=null;legal=[];if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}
+let deferredPrompt=null;
+window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;const b=$('#installBtn');if(b)b.style.display='inline-block';});
+document.addEventListener('click',e=>{if(e.target&&e.target.id==='installBtn'&&deferredPrompt){deferredPrompt.prompt();}});
+if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
+(async()=>{await loadMe();await refreshLobby();connectWS();
+  setInterval(()=>{if(gameId)refreshGame();else if(view==='jogar'&&profile)refreshLobby();},3000);
+  setInterval(()=>{if(gameId&&game)renderGame($('#app'));},500);
+})();
+</script>
+</body>
+</html>

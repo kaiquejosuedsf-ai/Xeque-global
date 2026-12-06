@@ -1,0 +1,1 @@
+{"appId":"com.xequeglobal.app","appName":"Xeque Global","ios":{"scheme":"xeque-global"},"plugins":{"SplashScreen":{"launchShowDuration":1500}},"server":{"cleartext":false,"url":"https://xeque-global.onrender.com"},"webDir":"public"}
