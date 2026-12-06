@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import { Chess } from "chess.js";
 import { WebSocketServer } from "ws";
 
@@ -320,6 +321,23 @@ function newGame(whiteId, blackId, tcKey, opts = {}, state = db) {
   return { id: state.nextGameId++, whiteId, blackId, timeControl: tcKey, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, initialFen: fen, createdAt: now, updatedAt: now };
 }
 function playerByIdIn(state, id) { return state.players.find((p) => p.id === id) || null; }
+// FENs da partida lance a lance (posição inicial + depois de cada
+// lance) e o último lance (origem/destino), para o painel de notação
+// rever posições e para a animação do lance. Se um lance não puder ser
+// repetido (ex.: largada da Australiana), fica com os FENs até aí.
+export function gameFens(initialFen, sans) {
+  const fens = [initialFen];
+  let lastMove = null;
+  try {
+    const chess = new Chess(initialFen);
+    for (const san of sans) {
+      const m = chess.move(san);
+      fens.push(chess.fen());
+      lastMove = { from: m.from, to: m.to, san: m.san };
+    }
+  } catch { /* fica com os FENs até aqui */ }
+  return { fens, lastMove };
+}
 function toGameState(gameIn, me) {
   const game = settleTimeout(gameIn);
   const white = playerById(game.whiteId), black = playerById(game.blackId);
@@ -327,8 +345,10 @@ function toGameState(gameIn, me) {
   const myColor = me ? (me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null) : null;
   const pub = (p, fallback) => p ? { id: p.id, name: p.name, country: p.country, rating: p.rating, title: titleFor(p.rating, p.name, p.founder) } : { id: 0, name: fallback, country: "", rating: 1200, title: null };
   let chess; try { chess = new Chess(game.fen); } catch { chess = new Chess(); }
+  const moves = parseMoves(game.moves);
+  const { fens, lastMove } = gameFens(game.initialFen || new Chess().fen(), moves);
   return {
-    id: game.id, fen: game.fen, moves: parseMoves(game.moves), status: game.status,
+    id: game.id, fen: game.fen, moves, fens, lastMove, status: game.status,
     result: game.result, endReason: game.endReason, timeControl: game.timeControl, variant: game.variant || "padrao",
     whiteDelta: game.whiteDelta ?? null, blackDelta: game.blackDelta ?? null,
     whiteEloBefore: game.whiteEloBefore ?? null, blackEloBefore: game.blackEloBefore ?? null,
@@ -448,15 +468,46 @@ const OPENINGS = [
   { id: "legal", name: "Armadilha de Légal", moves: ["e4", "e5", "Nf3", "Nc6", "Bc4", "d6", "Nc3", "Bg4", "h3", "Bh5", "Nxe5"], idea: "Armadilha clássica: sacrifica a dama e termina com mate de cavalo e bispo.", trap: "Se as pretas não comerem a dama, as brancas só ganham um peão." },
 ];
 // Ao Vivo: Mundial FIDE 2026 — dados da transmissão oficial do Lichess
-// (conferidos em 2026-12-06). O placar é recalculado no cliente quando
-// houver PGN novo; aqui fica o último estado conhecido.
+// (conferidos em 2026-12-06, após a partida 10: Sindarov venceu as
+// partidas 5 e 6 e lidera 6–4; a 10ª empatou em 43 lances). O placar é
+// recalculado no cliente quando houver PGN novo; aqui fica o último
+// estado conhecido.
 const WORLD_CHAMPIONSHIP = {
   event: "Campeonato Mundial FIDE 2026", place: "Genebra", players: ["Gukesh", "Sindarov"],
-  score: { Gukesh: 3.5, Sindarov: 5.5 }, gamesPlayed: 9,
-  nextGame: "Partida 10 — 2026-12-06, 11h (Brasília)",
+  score: { Gukesh: 4, Sindarov: 6 }, gamesPlayed: 10,
+  format: "14 partidas · primeiro a 7,5 pontos", dates: "24 nov – 12 dez 2026",
+  nextGame: "Partida 11 — 2026-12-07, 11h (Brasília), Sindarov de brancas",
   source: "Transmissão oficial do Lichess (broadcast FIDE)",
-  results: ["1/2-1/2", "0-1", "1/2-1/2", "0-1", "1/2-1/2", "1-0", "1/2-1/2", "0-1", "1/2-1/2"],
+  broadcastUrl: "https://lichess.org/broadcast/fide-world-chess-championship-2026/qfkdt8mn",
+  fideUrl: "https://worldchampionship.fide.com/",
+  results: ["1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1-0", "0-1", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2"],
 };
+// Outros torneios ao vivo (versão Muse): o topo da transmissão oficial
+// do Lichess (GET /api/broadcast/top, pública, sem login), sem o Mundial
+// (que tem o cartão próprio). Cache de 10 min; sem rede, volta a lista
+// dos últimos conhecidos.
+const OTHER_LIVE_FALLBACK = [
+  { name: "London Chess Classic 2026: Super Rapidplay", round: "Round 10", location: "Londres", url: "https://lichess.org/broadcast/london-chess-classic-2026-super-rapidplay/1V1OT8Fs" },
+  { name: "101 Final Campeonato Argentino Superior", round: "Round 6", location: "La Plata, Argentina", url: "https://lichess.org/broadcast/101-final-campeonato-argentino-superior-argentine-championship/F1ykJlgW" },
+  { name: "European Rapid & Blitz Chess & Fischer Random Championships 2026 | Blitz", round: "Round 1", location: "Portimão, Portugal", url: "https://lichess.org/broadcast/european-rapid-blitz-chess-fischer-random-championships-2026-blitz/uSQLkQdX" },
+  { name: "Kazakhstan Chess Cup 2026 — Finals | Open", round: "Round 7", location: "Almaty, Cazaquistão", url: "https://lichess.org/broadcast/kazakhstan-chess-cup-2026-finals-open/RK4Hpyz4" },
+  { name: "Campionato Italiano 2026 | Assoluto", round: "Semifinale Round 1", location: "Spilimbergo", url: "https://lichess.org/broadcast/campionato-italiano-2026-assoluto/UBCejtKQ" },
+  { name: "European Rapid & Blitz Chess & Fischer Random Championships 2026 | Rapid", round: "Round 11", location: "Portimão, Portugal", url: "https://lichess.org/broadcast/european-rapid-blitz-chess-fischer-random-championships-2026-rapid/eP0KCftf" },
+];
+let otherLiveCache = { at: 0, data: null };
+// Só para os testes: limpa o cache dos outros torneios ao vivo.
+export function clearOtherLiveCacheForTest() { otherLiveCache = { at: 0, data: null }; }
+export async function getOtherLiveTournaments(fetcher = fetchJson) {
+  const now = Date.now();
+  if (otherLiveCache.data && now - otherLiveCache.at < 10 * 60_000) return otherLiveCache.data;
+  try {
+    const top = await fetcher("https://lichess.org/api/broadcast/top?nb=10", 8000);
+    const list = (top?.active || []).filter((b) => b?.tour?.slug !== "fide-world-chess-championship-2026").slice(0, 6).map((b) => ({ name: b.tour.name, round: b.round?.name || "", location: b.tour.info?.location || "", url: b.tour.url || "" }));
+    if (!list.length) throw new Error("sem torneios");
+    otherLiveCache = { at: now, data: list };
+    return list;
+  } catch { return OTHER_LIVE_FALLBACK; }
+}
 
 // ---------- Torneios ----------
 function pairSwiss(players, history) {
@@ -732,13 +783,122 @@ function hasActiveGame(playerId) {
 
 
 // ---------- Jogar contra o computador (treino, sem Elo) ----------
+// O computador é o Stockfish 16 de verdade (pacote npm `stockfish`,
+// WASM single-threaded, que viaja junto no deploy — nada é baixado em
+// tempo de execução no Render). Os 3 níveis limitam a força dele:
+// Fácil = skill 2 (joga como iniciante: lances plausíveis, mas erra
+// bastante), Médio = skill 10, Difícil = skill 20 (força total).
+// Se o Stockfish falhar por algum motivo, o motor próprio antigo
+// (botChooseMoveLocal, 1 lance + material) assume na hora, sem quebrar
+// o jogo. A Komodo não entra aqui: é uma engine comercial e paga, sem
+// versão livre e legal para embutir no app.
 const BOT_LEVELS = {
   facil: { label: "Fácil" },
   medio: { label: "Médio" },
   dificil: { label: "Difícil" },
 };
+// Força do Stockfish por nível: skill (0-20) + profundidade da busca.
+const SF_CONFIG = {
+  facil: { skill: 2, depth: 6, timeoutMs: 8000 },
+  medio: { skill: 10, depth: 10, timeoutMs: 12000 },
+  dificil: { skill: 20, depth: 14, timeoutMs: 20000 },
+};
 const PIECE_VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
-function botChooseMove(fen, level) {
+let sfEnginePromise = null;
+let sfDisabled = false; // só para testes: prova o fallback sem Stockfish
+function sfWaitFor(lines, pred, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (lines.some(pred)) { clearInterval(iv); resolve(); }
+      else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); reject(new Error("Stockfish não respondeu")); }
+    }, 25);
+  });
+}
+// Carrega o Stockfish uma só vez (o ficheiro WASM + a rede NNUE viajam
+// no node_modules). A API do pacote é uma fábrica dupla: require()
+// devolve a fábrica, chamar sem argumentos devolve a fábrica interna, e
+// chamar essa com { locateFile } devolve a Promise do motor.
+function sfLoadEngine() {
+  if (sfEnginePromise) return sfEnginePromise;
+  sfEnginePromise = (async () => {
+    const require = createRequire(import.meta.url);
+    const sfDir = path.join(__dirname, "node_modules", "stockfish", "src");
+    const factory = require(path.join(sfDir, "stockfish-nnue-16-single.js"));
+    // O runtime Emscripten do Stockfish escreve por cima do fetch
+    // global (deixa-o a null) ao iniciar — guarda-se e repõe-se, senão
+    // o servidor (e os testes) perdem o fetch depois do primeiro uso.
+    const origFetch = globalThis.fetch;
+    let engine;
+    try {
+      engine = await factory()({ locateFile: (f) => (f.endsWith(".wasm") ? path.join(sfDir, f) : f) });
+    } finally {
+      if (origFetch) globalThis.fetch = origFetch;
+    }
+    const lines = [];
+    engine.addMessageListener((line) => lines.push(line));
+    const send = (cmd) => engine.onCustomMessage(cmd);
+    send("uci");
+    await sfWaitFor(lines, (l) => l === "uciok", 20000);
+    // A rede NNUE é carregada pelo caminho absoluto: relativa ao cwd
+    // ela não é encontrada quando o servidor arranca noutra pasta.
+    send(`setoption name EvalFile value ${path.join(sfDir, "nn-5af11540bbfe.nnue")}`);
+    send("setoption name Use NNUE value true");
+    send("isready");
+    await sfWaitFor(lines, (l) => l === "readyok", 10000);
+    return { engine, lines, send };
+  })();
+  sfEnginePromise.catch(() => { sfEnginePromise = null; });
+  return sfEnginePromise;
+}
+// Melhor lance do Stockfish para uma posição, em UCI. Os pedidos vão
+// em fila (o motor é single-threaded) e têm prazo: se demorar demais,
+// manda "stop" e quem chamou cai no motor próprio.
+let sfQueue = Promise.resolve();
+export async function stockfishBestMove(fen, { skill = 20, depth = 12, timeoutMs = 15000 } = {}) {
+  const { lines, send } = await sfLoadEngine();
+  const task = async () => {
+    lines.length = 0;
+    send(`setoption name Skill Level value ${skill}`);
+    send(`position fen ${fen}`);
+    send(`go depth ${depth}`);
+    const best = await new Promise((resolve, reject) => {
+      const t0 = Date.now();
+      const iv = setInterval(() => {
+        const line = lines.find((l) => l.startsWith("bestmove"));
+        if (line) { clearInterval(iv); resolve(line); }
+        else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); try { send("stop"); } catch {} reject(new Error("Stockfish demorou demais")); }
+      }, 25);
+    });
+    const m = best.match(/^bestmove\s+([a-h][1-8])([a-h][1-8])([qrbn])?/);
+    if (!m) throw new Error("Stockfish não devolveu lance");
+    return { from: m[1], to: m[2], promotion: m[3] || undefined };
+  };
+  const run = sfQueue.then(task);
+  sfQueue = run.catch(() => {});
+  return run;
+}
+// Gancho só para testes: desliga/liga o Stockfish para provar o fallback.
+export function disableStockfishForTest() { sfDisabled = true; }
+export function enableStockfishForTest() { sfDisabled = false; }
+// O lance do computador: Stockfish primeiro; se falhar, motor próprio.
+export async function botChooseMove(fen, level) {
+  const cfg = SF_CONFIG[level] || SF_CONFIG.medio;
+  if (!sfDisabled) {
+    try {
+      const mv = await stockfishBestMove(fen, cfg);
+      // Defesa: o lance tem de ser legal nesta posição; se não for, cai
+      // no motor próprio em vez de quebrar o jogo.
+      const chess = new Chess(fen);
+      const legal = chess.moves({ verbose: true }).some((m) => m.from === mv.from && m.to === mv.to && (mv.promotion ? m.promotion === mv.promotion : true));
+      if (legal) return { from: mv.from, to: mv.to, promotion: mv.promotion || "q" };
+    } catch { /* cai no motor próprio abaixo */ }
+  }
+  return botChooseMoveLocal(fen, level);
+}
+// Motor próprio (fallback): Fácil aleatório, Médio ganancioso por
+// capturas/xeques, Difícil 1 lance por material + mate imediato.
+export function botChooseMoveLocal(fen, level) {
   const chess = new Chess(fen);
   const moves = chess.moves({ verbose: true });
   if (!moves.length) return null;
@@ -778,8 +938,10 @@ function toBotState(bg, me) {
   const botName = `Computador (${BOT_LEVELS[bg.level]?.label || "Médio"})`;
   const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: me?.rating ?? 1200, title: me ? titleFor(me.rating, me.name, me.founder) : null };
   const bot = { id: 0, name: botName, country: "", rating: 1200, title: null };
+  const botMoves = parseMoves(bg.moves);
+  const { fens: botFens, lastMove: botLastMove } = gameFens(new Chess().fen(), botMoves);
   return {
-    id: bg.id, kind: "bot", fen: bg.fen, moves: parseMoves(bg.moves), status: bg.status,
+    id: bg.id, kind: "bot", fen: bg.fen, moves: botMoves, fens: botFens, lastMove: botLastMove, status: bg.status,
     result: bg.result, endReason: bg.endReason, timeControl: bg.timeControl, variant: "padrao",
     incrementMs: bg.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
     turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor: bg.playerColor, level: bg.level, levelLabel: BOT_LEVELS[bg.level]?.label || "Médio",
@@ -960,6 +1122,22 @@ export function onlineCounts(now = Date.now()) {
   }
   return { players, guests };
 }
+export function isOnline(playerId, now = Date.now()) {
+  const seen = presence.get(`p:${playerId}`);
+  if (seen == null) return false;
+  if (now - seen > ONLINE_WINDOW_MS) { presence.delete(`p:${playerId}`); return false; }
+  return true;
+}
+// Ritmo que o jogador está a jogar agora: o da partida ativa mais
+// recente dele, ou o da fila se estiver à espera de oponente. Só o
+// ritmo público da partida/fila atual — nada de dados privados.
+export function currentRhythmFor(playerId, now = Date.now()) {
+  const active = db.games.filter((g) => g.status === "active" && (g.whiteId === playerId || g.blackId === playerId)).sort((a, b) => b.id - a.id)[0];
+  if (active) return TIME_CONTROLS[active.timeControl]?.label ?? active.timeControl;
+  const queued = db.queue.find((e) => e.playerId === playerId && now - e.createdAt < 10 * 60_000);
+  if (queued) return TIME_CONTROLS[queued.timeControl]?.label ?? queued.timeControl;
+  return null;
+}
 function touchPresenceFrom({ q = {}, body = {}, headers = {} }) {
   const me = authPlayer({ q, body, headers });
   if (me) { touchPresence(me.id, null); return; }
@@ -1068,7 +1246,21 @@ const routes = {
     save();
     return { profile: pubPlayer(me) };
   },
-  "POST /api/profile": async ({ body }) => {
+  "POST /api/profile": async ({ body, headers }) => {
+    // Conta logada: editar o próprio nome e país (como na versão Muse).
+    // O nome é o nome de usuário do login, por isso não pode ser o de
+    // outro jogador.
+    const me = authPlayer({ body, headers });
+    if (me?.passwordHash) {
+      const name = String(body.name || "").trim();
+      const country = String(body.country || "");
+      if (!name || name.length < 2 || name.length > 24) err("Escolha um nome com 2 a 24 caracteres.");
+      const taken = playerByName(name);
+      if (taken && taken.id !== me.id) err("Esse nome já está em uso.");
+      me.name = name; me.country = country.slice(0, 56); me.updatedAt = Date.now();
+      save();
+      return { profile: pubPlayer(me) };
+    }
     // Compatibilidade com o perfil antigo por guestId (sem senha).
     const { guestId, name, country = "" } = body;
     if (!guestId || guestId.length < 8) err("guestId inválido.");
@@ -1106,7 +1298,7 @@ const routes = {
       timeControls: Object.entries(TIME_CONTROLS).map(([k, v]) => ({ key: k, label: v.label })),
       liveGames: live.map((g) => ({ id: g.id, whiteName: nameOf(g.whiteId), blackName: nameOf(g.blackId), timeControl: g.timeControl, variant: g.variant, moveCount: parseMoves(g.moves).length })),
       myRecent: recent.map((g) => { const myColor = g.whiteId === me.id ? "w" : "b"; const delta = myColor === "w" ? g.whiteDelta : g.blackDelta; const before = myColor === "w" ? g.whiteEloBefore : g.blackEloBefore; return { id: g.id, opponentName: nameOf(g.whiteId === me.id ? g.blackId : g.whiteId), myColor, result: g.result, endReason: g.endReason, timeControl: g.timeControl, delta: delta ?? null, eloBefore: before ?? null, eloAfter: delta == null || before == null ? null : before + delta, finishedAt: new Date(g.updatedAt).toISOString() }; }),
-      leaderboard: leaders.map(pubPlayer),
+      leaderboard: leaders.map((p) => { const online = isOnline(p.id, now); return { ...pubPlayer(p), online, currentRhythm: online ? currentRhythmFor(p.id, now) : null }; }),
     };
   },
   "POST /api/queue": async ({ body, headers }) => {
@@ -1197,7 +1389,7 @@ const routes = {
     db.botGames.push(bg);
     // Se o computador é brancas, ele joga primeiro.
     if (playerColor === "b") {
-      const mv = botChooseMove(bg.fen, level);
+      const mv = await botChooseMove(bg.fen, level);
       if (mv) botApplyMove(bg, { from: mv.from, to: mv.to, promotion: mv.promotion || "q" });
     }
     save();
@@ -1231,7 +1423,7 @@ const routes = {
     catch { err("Lance ilegal."); }
     // O computador responde na hora.
     if (bg.status === "active") {
-      const mv = botChooseMove(bg.fen, bg.level);
+      const mv = await botChooseMove(bg.fen, bg.level);
       if (mv) botApplyMove(bg, { from: mv.from, to: mv.to, promotion: mv.promotion || "q" });
       else { bg.status = "finished"; bg.result = "1/2-1/2"; bg.endReason = "stalemate"; }
     }
@@ -1260,7 +1452,18 @@ const routes = {
     // para o cliente mostrar um anel nessas casas e um pontinho nas
     // outras, como no Lichess/Chess.com.
     const legalFor = (fen) => {
-      const chess = new Chess(fen);
+      let chess = new Chess(fen);
+      // Pré-lance: fora da vez, o jogador pode ver os lances da sua
+      // peça como se fosse a vez dele (a validade é conferida de novo
+      // quando o lance chega ao servidor). O chess.js só devolve
+      // lances do lado a jogar, por isso vira a vez no FEN quando a
+      // peça é da cor contrária.
+      const piece = chess.get(q.from);
+      if (piece && piece.color !== chess.turn()) {
+        const parts = fen.split(" ");
+        parts[1] = piece.color;
+        chess = new Chess(parts.join(" "));
+      }
       const verbose = chess.moves({ square: q.from, verbose: true });
       return { moves: verbose.map((m) => m.to), captures: verbose.filter((m) => m.captured || (m.flags || "").includes("e")).map((m) => m.to) };
     };
@@ -1486,10 +1689,10 @@ const routes = {
     return { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: "Análise leve (material + posição, 1 lance + capturas), sem motor externo — uma estimativa, não uma análise de mestre." };
   },
   // --- Ao Vivo ---
-  "GET /api/live": ({ q, headers }) => {
+  "GET /api/live": async ({ q, headers }) => {
     const me = authPlayer({ q, headers });
     const live = db.games.filter((g) => g.status === "active").map((g) => toGameState(g, me));
-    return { world: WORLD_CHAMPIONSHIP, liveGames: live };
+    return { world: WORLD_CHAMPIONSHIP, liveGames: live, otherTournaments: await getOtherLiveTournaments() };
   },
   // --- Migração (só dados públicos, só APIs oficiais, sem senha de lá) ---
   "GET /api/migrate/lichess": async ({ q }) => {
@@ -1668,5 +1871,9 @@ if (IS_MAIN) {
   // criar o lote da hora seguinte).
   if (ensureHourlyTournaments()) save();
   scheduleHourlyTournaments();
+  // Aquece o Stockfish em segundo plano: o primeiro jogo contra o
+  // computador não espera o WASM carregar. Se falhar, o motor próprio
+  // assume — o aquecimento nunca trava o arranque.
+  sfLoadEngine().catch(() => {});
   server.listen(PORT, () => console.log(`Xeque Global (app) em http://localhost:${PORT}`));
 }

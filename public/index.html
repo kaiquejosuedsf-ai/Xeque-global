@@ -36,7 +36,23 @@
      relógio. Agora fica menor e limitado pela altura da janela, para o
      tabuleiro e os relógios caberem sem rolar. No celular não muda nada. */
   @media (min-width:768px){.board{width:max(320px,min(460px,calc(100vh - 330px)))}}
-  .sq{display:flex;align-items:center;justify-content:center;font-size:clamp(24px,7vw,42px);line-height:1;cursor:pointer;user-select:none;min-width:0;min-height:0;position:relative}
+  .sq{display:flex;align-items:center;justify-content:center;font-size:clamp(24px,7vw,42px);line-height:1;cursor:pointer;user-select:none;min-width:0;min-height:0;position:relative;touch-action:none}
+  .sq.premove-from{outline:3px solid #e74c3c;outline-offset:-3px}
+  .sq.premove{outline:3px solid #e74c3c;outline-offset:-3px}
+  /* Peça a ser arrastada: segue o dedo/cursor por cima do tabuleiro. */
+  .drag-ghost{position:fixed;z-index:50;pointer-events:none;font-size:clamp(24px,7vw,42px);opacity:.85;transform:translate(-50%,-50%)}
+  /* Painel de notação: tira a lista de lances do meio da tela e põe
+     num painel próprio. No PC fica na lateral do tabuleiro; no
+     celular fica abaixo dele e pode ser recolhido. */
+  .game-wrap{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+  .board-col{flex:1 1 420px;min-width:0}
+  .notation{flex:1 1 200px;min-width:200px;max-width:340px;background:#1b1917;border-radius:10px;padding:10px}
+  .notation-list{max-height:280px;overflow-y:auto}
+  .notation-list table{width:100%}
+  .notation-list td{padding:3px 6px;border-bottom:1px solid #2a2725}
+  .notation button.move-btn{background:transparent;color:#ededed;padding:4px 8px;margin:1px}
+  .notation button.move-btn.cur{background:#7fa650;color:#fff}
+  @media (min-width:768px){.notation{max-width:300px}}
   .coord{position:absolute;font-size:11px;font-weight:700;line-height:1;pointer-events:none}
   .coord-f{right:3px;bottom:2px}
   .coord-r{left:3px;top:2px}
@@ -97,6 +113,15 @@ let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], l
 // tabuleiro para o estado anterior — sem isto, o lance apareceria e
 // sumia por um instante. Limpo quando o servidor responde.
 let pendingMove=null;
+// Rever um lance no painel de notação: ply (0 = posição inicial) que
+// está a ser revisto, ou null para acompanhar a partida ao vivo.
+let reviewPly=null;
+// Pré-lance (online): lance guardado enquanto é a vez do adversário;
+// é jogado sozinho quando a vez volta para o jogador.
+let premove=null;
+let notationOpen=true, lastNotationMoves=0;
+// Arrastar e soltar: estado do arrasto em curso (null fora dele).
+let dragState=null, moveAnim=null, dragHandledAt=0;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
 let botGameId=null;
 // Som dos lances (WebAudio, sem ficheiros externos): clique curto no
@@ -179,14 +204,17 @@ async function refreshLobby(){try{lobby=await api('/api/lobby?guestId='+guestId)
 async function refreshGame(){if(!gameId||pendingMove)return;try{const r=await api('/api/game?id='+gameId+'&guestId='+guestId);if(!r.game){gameId=null;render();return;}
   const sig=gameSig(r.game);fetchedAt=Date.now();
   if(game&&sig===lastGameSig){game=r.game;tickClocks();return;} // nada mudou: só o relógio
-  game=r.game;lastGameSig=sig;validateSelection();render();}catch(e){}}
+  game=r.game;lastGameSig=sig;validateSelection();render();maybePlayPremove();}catch(e){}}
 let ws=null;
 function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(token)ws.send(JSON.stringify({type:'presence',token}));if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=()=>refreshGame();ws.onclose=()=>{setTimeout(()=>{if(!ws||ws.readyState===3)connectWS();},3000);};}catch{}}
 function tabsHtml(){
-  const t=[['jogar','🎯 Jogar'],['treino','🧩 Treino'],['torneios','🏆 Torneios'],['aovivo','📺 Ao Vivo'],['migrar','🔄 Migrar'],['doacoes','💚 Doações'],['perfil','👤 Perfil']];
+  // Abas iguais às da versão Muse, na mesma ordem e com os mesmos
+  // rótulos — incluindo o "Sair" no fim da barra.
+  const t=[['jogar','♟ Jogar'],['treino','🎯 Treino'],['torneios','🏆 Torneios'],['aovivo','🔴 Ao Vivo'],['migrar','🔗 Migração'],['doacoes','❤️ Doações'],['perfil','Perfil'],['sair','Sair']];
   return `<div class="tabs">${t.map(([k,l])=>`<button class="${view===k?'':'sec'} ${view===k?'on':''}" data-view="${k}">${l}</button>`).join('')}</div>`;
 }
-function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{review=null;view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();if(view==='doacoes')await loadDonations();render();});}
+async function doLogout(){await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';guestMode=false;localStorage.removeItem('xg-guest-mode');render();}
+function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{if(b.dataset.view==='sair'){await doLogout();return;}review=null;view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();if(view==='doacoes')await loadDonations();render();});}
 function render(){
   const app=$('#app');
   if(review){renderReview(app);return;}
@@ -200,7 +228,7 @@ function render(){
   if(view==='doacoes')return renderDonations(app,h);
   if(view==='perfil')return renderProfile(app,h);
   // Jogar
-  if(lobby) h+=`<p class="online">🟢 <b>${lobby.onlineCount}</b> ${lobby.onlineCount===1?'jogador online':'jogadores online'} agora</p>`;
+  if(lobby) h+=`<h2>Saguão do Xeque Global</h2><p class="online">🟢 <b>${lobby.onlineCount}</b> ${lobby.onlineCount===1?'jogador online':'jogadores online'} agora</p><p class="muted">${lobby.waitingCount} na fila · ${lobby.liveGames.length} ao vivo</p>`;
   h+=`<div class="card"><b>${esc(profile.name)}</b> <span class="badge">${esc(profile.title?.label||'')}</span> ${profile.title?.founder?'· Fundador':''} · Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D</div>`;
   h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao"${selVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selVar==='australiana'?' selected':''}>Australiana</option></select></label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${tcLabel(lobby.myTimeControl)}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
   // Desafio direto: convidar um jogador pelo nome de usuário.
@@ -209,13 +237,14 @@ function render(){
   if(ch.incoming.length)h+=`<h3>Desafios recebidos</h3>${ch.incoming.map(c=>`<div class="row"><span><b>${esc(c.fromName)}</b> (${c.fromRating}) quer jogar com você · ${tcLabel(c.timeControl)} · ${esc(c.variant)}</span><button data-ch-accept="${c.id}">Aceitar</button><button class="sec" data-ch-decline="${c.id}">Recusar</button></div>`).join('')}`;
   if(ch.outgoing.length)h+=`<h3>Desafios enviados</h3>${ch.outgoing.map(c=>`<div class="row"><span>Aguardando <b>${esc(c.toName)}</b> (${c.toRating}) · ${tcLabel(c.timeControl)} · ${esc(c.variant)}</span><button class="sec" data-ch-cancel="${c.id}">Cancelar</button></div>`).join('')}`;
   h+=`</div>`;
-  h+=`<div class="card"><h2>🤖 Jogar contra o computador</h2><p class="muted">Treino — não vale Elo do ranking. O computador responde logo após o seu lance.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc"><option value="none" selected>Sem relógio</option>${(lobby?.timeControls||[]).filter(t=>t.key!=='none').map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
+  h+=`<div class="card"><h2>🤖 Jogar contra o computador</h2><p class="muted">Treino — não vale Elo do ranking. O computador responde logo após o seu lance.</p><p class="muted">Fácil — para aprender: o computador joga sem pressa e deixa passar boas chances. · Médio — joga direitinho e aproveita peças penduradas, mas ainda escapa uma ou outra. · Difícil — pensa alguns lances à frente. Desafio de verdade.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc"><option value="none" selected>Sem relógio</option>${(lobby?.timeControls||[]).filter(t=>t.key!=='none').map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
   if(lobby){
     if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
     if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.delta==null?'':(g.delta>0?'+'+g.delta:g.delta)+' Elo'}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button> <button class="sec" data-analyze="${g.id}">Analisar</button></td></tr>`).join('')}</table></div>`;
-    if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500.</p></div>`;
+    if(lobby.leaderboard.length){const TITLES=[['XMN','Xeque Mestre Nacional',2100],['XCM','Xeque Candidato a Mestre',2200],['XM','Xeque Mestre',2300],['XMI','Xeque Mestre Internacional',2400],['XGM','Xeque Grande Mestre',2500]];const nextTitle=TITLES.find(t=>profile.rating<t[2]);const progressTxt=nextTitle?`Você tem ${profile.rating} de Elo — faltam ${nextTitle[2]-profile.rating} pontos para o título de ${nextTitle[0]}.`:`Você já tem o título máximo, XGM.`;h+=`<div class="card"><h2>Ranking global do Xeque Global</h2><p class="muted">Os melhores jogadores do Xeque Global, com suas titulações ao lado do nome e do Elo.</p><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${p.online?'🟢 ':''}${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td><td>${p.online?(p.currentRhythm?esc(p.currentRhythm):'online'):''}</td></tr>`).join('')}</table><p class="muted">🟢 online — o ritmo é a partida ou a fila atual.</p><h3>Titulações</h3><p class="muted">${TITLES.map(t=>`${t[0]} — ${t[1]} (a partir de ${t[2]} de Elo)`).join(' · ')}</p><p class="muted">${progressTxt}</p><button class="sec" id="editProfileBtn">Editar meu perfil</button></div>`;}
   }
   app.innerHTML=h; bindTabs(); bindEyes();
+  const epb=$('#editProfileBtn'); if(epb) epb.onclick=()=>{view='perfil';render();};
   const tcSel=$('#tcSel'); if(tcSel) tcSel.onchange=(e)=>{selTc=e.target.value;saveSel('tc',selTc);};
   const varSel=$('#varSel'); if(varSel) varSel.onchange=(e)=>{selVar=e.target.value;saveSel('var',selVar);};
   const chTc=$('#chTc'); if(chTc) chTc.onchange=(e)=>{selChTc=e.target.value;saveSel('chtc',selChTc);};
@@ -233,7 +262,7 @@ function render(){
   const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
 }
 function renderAuth(app){
-  let h=`<div class="card"><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
+  let h=`<div class="card"><h1>Xeque Global</h1><p class="muted">Xadrez online · Brasil e mundo</p><p><b>Bem-vindo ao Xeque Global</b></p><p class="muted">Partidas ao vivo contra jogadores do Brasil e do mundo, com relógio, ranking e revanche — só no Xeque Global.</p><ul><li>Partidas ao vivo em Bullet, Blitz, Rápidas e Clássico, com ranking de Elo e titulações.</li><li>Treino diário com problemas, aulas de aberturas e lições para iniciantes.</li><li>Torneios em vários formatos e variantes, como Chess960 e Australiana.</li><li>Mundial ao vivo — acompanhe o Campeonato Mundial lance a lance.</li></ul><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
   h+=`<div class="row"><button class="${authMode==='login'?'':'sec'}" data-auth="login">Entrar</button><button class="${authMode==='register'?'':'sec'}" data-auth="register">Criar conta</button><button class="sec" data-auth="recover">Esqueci a senha</button></div>`;
   if(authMode==='recover'){
     h+=`<p class="muted">Use o código de recuperação de uso único que você gerou no Perfil enquanto estava logado. A senha nova não apaga seu perfil nem seu Elo.</p><input id="u" placeholder="Nome de usuário"><span class="pw"><input id="code" placeholder="Código de recuperação (6 dígitos)"><span id="eyeCode"></span></span><span class="pw"><input type="password" id="pw2" placeholder="Nova senha">${eyeBtn('pw2')}</span><button id="doAuth">Criar nova senha</button>`;
@@ -260,7 +289,7 @@ function renderAuth(app){
 // e participar de torneios — nunca é obrigada.
 function renderGuest(app){
   const tcs=lobby?.timeControls||[{key:'none',label:'Sem relógio'},{key:'1+0',label:'Bullet 1+0'},{key:'3+2',label:'Blitz 3+2'},{key:'5+0',label:'Blitz 5+0'},{key:'10+5',label:'Rápidas 10+5'},{key:'30+20',label:'Clássico 30+20'}];
-  let h=`<div class="card"><h2>🎮 Jogar sem cadastro</h2><p class="muted">Jogue contra o computador sem criar conta — treino, sem Elo e sem ranking. Se gostar, crie sua conta grátis para jogar online.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc">${tcs.map(t=>`<option value="${t.key}"${t.key==='none'?' selected':''}>${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
+  let h=`<div class="card"><h2>🎮 Jogar sem cadastro</h2><p class="muted">Jogue contra o computador sem criar conta — treino, sem Elo e sem ranking. Se gostar, crie sua conta grátis para jogar online.</p><p class="muted">Fácil — para aprender: o computador joga sem pressa e deixa passar boas chances. · Médio — joga direitinho e aproveita peças penduradas, mas ainda escapa uma ou outra. · Difícil — pensa alguns lances à frente. Desafio de verdade.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc">${tcs.map(t=>`<option value="${t.key}"${t.key==='none'?' selected':''}>${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
   h+=`<div class="card"><h2>🙂 Gostou do Xeque Global?</h2><p class="muted">Crie sua conta grátis para jogar online contra jogadores do mundo todo, entrar no ranking Elo e participar de torneios.</p><div class="row"><button id="guestSignup">Criar conta grátis</button><button class="sec" id="guestLogin">Já tenho conta — Entrar</button></div></div>`;
   app.innerHTML=h;
   $('#botBtn').onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
@@ -349,7 +378,8 @@ function renderTournaments(app,h){
 }
 function renderLive(app,h){
   const w=liveData?.world;
-  h+=`<div class="card"><h2>🏆 ${esc(w?.event||'Mundial')}</h2><p><b>${esc(w?.players?.[0]||'Gukesh')}</b> ${w?.score?.Gukesh??'–'} x ${w?.score?.Sindarov??'–'} <b>${esc(w?.players?.[1]||'Sindarov')}</b></p><p class="muted">${esc(w?.place||'')} · ${w?.gamesPlayed||0} partidas · Próxima: ${esc(w?.nextGame||'')}</p><p class="muted">Fonte: ${esc(w?.source||'')}</p><p class="muted">Resultados: ${(w?.results||[]).join(' · ')}</p></div>`;
+  h+=`<div class="card"><h2>🏆 ${esc(w?.event||'Mundial')}</h2><p><b>${esc(w?.players?.[0]||'Gukesh')}</b> ${w?.score?.Gukesh??'–'} x ${w?.score?.Sindarov??'–'} <b>${esc(w?.players?.[1]||'Sindarov')}</b></p><p class="muted">${esc(w?.place||'')} · ${esc(w?.dates||'')} · ${esc(w?.format||'')} · ${w?.gamesPlayed||0} partidas · Próxima: ${esc(w?.nextGame||'')}</p><p class="muted">Fonte: ${esc(w?.source||'')}</p><p class="muted">Resultados: ${(w?.results||[]).join(' · ')}</p><p class="muted"><a href="${esc(w?.broadcastUrl||'https://lichess.org/broadcast/fide-world-chess-championship-2026/qfkdt8mn')}" target="_blank" rel="noopener">Transmissão no Lichess</a> · <a href="${esc(w?.fideUrl||'https://worldchampionship.fide.com/')}" target="_blank" rel="noopener">Site oficial da FIDE</a></p></div>`;
+  h+=`<div class="card"><h2>Outros torneios ao vivo</h2>${(liveData?.otherTournaments||[]).map(t=>`<p><a href="${esc(t.url||'')}" target="_blank" rel="noopener">${esc(t.name)}</a> <span class="muted">· ${esc(t.round||'')} · ${esc(t.location||'')}</span></p>`).join('')||'<p class="muted">Sem outros torneios ao vivo agora.</p>'}</div>`;
   h+=`<div class="card"><h2>Partidas ao vivo do Xeque Global</h2>${(liveData?.liveGames||[]).map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.white.name)} x ${esc(g.black.name)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.moves.length} lances</span></div>`).join('')||'<p class="muted">Nenhuma partida ao vivo agora.</p>'}</div>`;
   app.innerHTML=h; bindTabs();
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
@@ -398,15 +428,17 @@ function renderMigrate(app,h){
 function renderProfile(app,h){
   const isFounderName = (profile.name||'').toLowerCase().replace(/_/g,'').includes('kaique');
   h+=`<div class="card"><h2>👤 ${esc(profile.name)}</h2><p>Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D · ${esc(profile.country||'')}</p>
+  <h3>Editar perfil</h3><div class="row"><input id="pfName" placeholder="Nome de usuário" maxlength="24" value="${esc(profile.name)}"><input id="pfCountry" placeholder="País (ex.: Brasil)" maxlength="56" value="${esc(profile.country||'')}"><button id="saveProfile">Guardar perfil</button></div><span id="pfmsg"></span>
   ${isFounderName && !profile.title?.founder ? `<h3>Fundador</h3><p class="muted">Você joga como jogador normal. Quando quiser, volte com o título e os 2500 de Elo.</p><button id="restoreFounder">Restaurar fundador (2500 Elo · XGM)</button><span id="fmsg"></span>` : ''}
   <h3>Trocar senha</h3><span class="pw"><input type="password" id="curpw" placeholder="Senha atual">${eyeBtn('curpw')}</span><span class="pw"><input type="password" id="newpw" placeholder="Nova senha">${eyeBtn('newpw')}</span><button id="chgPw">Trocar senha</button><span id="pwmsg"></span>
   <h3>Código de recuperação</h3><p class="muted">Gere um código de uso único e guarde num lugar seguro. É ele que permite criar uma nova senha se você esquecer a atual.</p><button id="genCode">Gerar código de recuperação</button><p id="codemsg"></p>
   <div class="row"><button class="sec" id="logoutBtn">Sair da conta</button></div></div>`;
   app.innerHTML=h; bindTabs(); bindEyes();
   const rf=$('#restoreFounder'); if(rf) rf.onclick=async()=>{try{const r=await post('/api/founder/restore',{});profile=r.profile;$('#fmsg').innerHTML='<span class="ok">Fundador restaurado: 2500 Elo · XGM!</span>';render();refreshLobby();}catch(e){const m=$('#fmsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  $('#saveProfile').onclick=async()=>{try{const r=await post('/api/profile',{name:$('#pfName').value,country:$('#pfCountry').value});profile=r.profile;$('#pfmsg').innerHTML='<span class="ok">Perfil guardado!</span>';render();refreshLobby();}catch(e){$('#pfmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#chgPw').onclick=async()=>{try{const r=await post('/api/change-password',{currentPassword:$('#curpw').value,newPassword:$('#newpw').value});token=r.token;localStorage.setItem('xg-token',token);$('#pwmsg').innerHTML='<span class="ok">Senha trocada!</span>';}catch(e){$('#pwmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#genCode').onclick=async()=>{try{const r=await post('/api/recovery-code',{});$('#codemsg').innerHTML=`<b>Código: ${r.code}</b> — ${esc(r.warning)}`;}catch(e){$('#codemsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
-  $('#logoutBtn').onclick=async()=>{await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';guestMode=false;localStorage.removeItem('xg-guest-mode');render();};
+  $('#logoutBtn').onclick=doLogout;
 }
 // Rever uma partida lance a lance: tabuleiro, lista de lances e, quando
 // é uma análise, barra de avaliação, classificação de cada lance
@@ -455,9 +487,13 @@ function renderGame(app){
   // computador). Na primeira vez que a partida aparece não toca nada,
   // para não soar os lances que já estavam lá.
   const gid=gameId||botGameId;
-  if(heardGameId!==gid){heardGameId=gid;lastHeardMoves=game.moves.length;}
-  else if(game.moves.length>lastHeardMoves){playMoveSound(game.moves[game.moves.length-1]);lastHeardMoves=game.moves.length;}
-  const c=clocksNow();const b=fenBoard(game.fen);
+  if(heardGameId!==gid){heardGameId=gid;lastHeardMoves=game.moves.length;reviewPly=null;premove=null;lastNotationMoves=0;}
+  else if(game.moves.length>lastHeardMoves){playMoveSound(game.moves[game.moves.length-1]);lastHeardMoves=game.moves.length;if(!pendingMove&&game.lastMove)moveAnim={from:game.lastMove.from,to:game.lastMove.to};}
+  if(game.status!=='active')premove=null;
+  // A rever um lance no painel de notação: o tabuleiro mostra a
+  // posição desse lance; null = acompanhar a partida ao vivo.
+  const showFen=reviewPly!=null?(game.fens?.[reviewPly]||game.fen):game.fen;
+  const c=clocksNow();const b=fenBoard(showFen);
   const me=game.myColor;const myTurn=game.status==='active'&&me&&game.turn===me;
   const resultTxt=game.status==='finished'?(game.result==='1-0'?'Brancas venceram':game.result==='0-1'?'Pretas venceram':'Empate')+' ('+(game.endReason||'')+')':'';
   const isBot=game.kind==='bot';
@@ -508,10 +544,10 @@ function renderGame(app){
   const clockWHtml = `<span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}" id="clockW">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span>`;
   // Com o tabuleiro virado, o relógio do jogador (pretas) fica embaixo.
   const clocksHtml = flipped ? clockWHtml + clockBHtml : clockBHtml + clockWHtml;
-  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${checkBanner}${mateBanner}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
+  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador · ${esc(game.levelLabel||'')} · ${tcLabel(game.timeControl)}</b></p><p class="muted">Partida de treino — não vale Elo e não entra no ranking.</p>`:''}${checkBanner}${mateBanner}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
     ${clocksHtml}</div>`}
   <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${eloLine}${game.status==='finished'&&isBot&&!profile?'<p class="muted">🙂 Gostou? Crie sua conta grátis para jogar online, entrar no ranking Elo e participar de torneios.</p>':''}
-  <div class="board">`;
+  <div class="game-wrap"><div class="board-col"><div class="board">`;
   for(let r=0;r<8;r++)for(let col=0;col<8;col++){
     const sq=sqAt(r,col);
     const p=b[8-(+sq[1])]['abcdefgh'.indexOf(sq[0])];
@@ -519,9 +555,18 @@ function renderGame(app){
     // número da fileira na coluna da esquerda (do ponto de vista de quem vê).
     const coordF=r===7?`<span class="coord coord-f">${sq[0]}</span>`:'';
     const coordR=col===0?`<span class="coord coord-r">${sq[1]}</span>`:'';
-    h+=`<div class="sq ${(r+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''} ${selected===sq?'sel':''} ${legal.includes(sq)?'legal':''} ${legalCaptures.includes(sq)?'capture':''}" data-sq="${sq}">${coordR}${coordF}${p?PIECES[p]:''}</div>`;
+    h+=`<div class="sq ${(r+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''} ${selected===sq?'sel':''} ${premove&&premove.from===sq?'premove-from':''} ${premove&&premove.to===sq?'premove':''} ${legal.includes(sq)?'legal':''} ${legalCaptures.includes(sq)?'capture':''}" data-sq="${sq}">${coordR}${coordF}${p?PIECES[p]:''}</div>`;
   }
-  h+=`</div><p class="moves">${game.moves.map((m,i)=>(i%2===0?(Math.floor(i/2)+1)+'. ':'')+m).join(' ')||'Sem lances ainda.'}</p>`;
+  // Painel próprio de notação (JM): a lista de lances sai do meio da
+  // tela e vai para um painel ao lado do tabuleiro (PC) ou abaixo dele
+  // (celular, recolhível). Clique num lance para rever a posição.
+  const curPly=reviewPly!=null?reviewPly:game.moves.length;
+  let nrows='';
+  for(let i=0;i<game.moves.length;i+=2){
+    const w=game.moves[i], bl=game.moves[i+1];
+    nrows+=`<tr><td>${Math.floor(i/2)+1}.</td><td><button class="move-btn ${curPly===i+1?'cur':''}" data-ply="${i+1}">${esc(w)}</button></td><td>${bl?`<button class="move-btn ${curPly===i+2?'cur':''}" data-ply="${i+2}">${esc(bl)}</button>`:''}</td></tr>`;
+  }
+  h+=`</div></div><aside class="notation"><div class="row"><b>Lances</b><button class="sec" id="notationToggle">${notationOpen?'Recolher':'Mostrar'}</button>${reviewPly!=null?'<button class="sec" id="backLive">▶ Posição atual</button>':''}</div>${notationOpen?`<div class="notation-list" id="notationList"><table>${nrows||`<tr><td>Nenhum lance ainda.${game.kind==='bot'?(game.myColor==='b'?' O computador joga de brancas e começa.':' Você joga de brancas e começa.'):''}</td></tr>`}</table></div><p class="muted">Clique num lance para rever a posição.${premove?` Pré-lance: ${premove.from} → ${premove.to} — joga sozinho quando for a sua vez.`:''}</p>`:''}</aside></div>`;
   if(game.variant==='australiana')h+=`<p class="muted">Bolso — Brancas: ${game.pockets.white.join(', ')||'vazio'} · Pretas: ${game.pockets.black.join(', ')||'vazio'} — para largar uma peça, toque nela no bolso e depois numa casa vazia.</p><div class="row">${(me==='w'?game.pockets.white:me==='b'?game.pockets.black:[]).map(p=>`<button data-drop="${p}">${PIECES[me==='w'?p.toUpperCase():p.toLowerCase()]}</button>`).join('')}</div>`;
   h+=`<div class="row">`;
   if(game.status==='active'&&me){
@@ -536,21 +581,46 @@ function renderGame(app){
     h+=`<button id="analyzeBtn">🔍 Analisar partida</button>`;
   }
   if(game.status==='finished'&&isBot&&!profile)h+=`<button id="guestSignup2">Criar conta grátis</button>`;
-  h+=`<button class="sec" id="soundBtn">${soundOn?'🔊 Som: ligado':'🔇 Som: desligado'}</button><button class="sec" id="backBtn">Voltar ao lobby</button></div><span id="msg"></span></div>`;
+  h+=`<button class="sec" id="soundBtn">${soundOn?'🔊 Som: ligado':'🔇 Som: desligado'}</button><button class="sec" id="backBtn">← Saguão</button></div><span id="msg"></span></div>`;
   app.innerHTML=h;
-  const gs2=$('#guestSignup2');if(gs2)gs2.onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='register';authMsg='';gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;render();};
+  const gs2=$('#guestSignup2');if(gs2)gs2.onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='register';authMsg='';gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;reviewPly=null;premove=null;render();};
   const sb=$('#soundBtn');if(sb)sb.onclick=()=>{soundOn=!soundOn;localStorage.setItem('xg-sound',soundOn?'on':'off');if(soundOn)playMoveSound('e4');render();};
-  document.querySelectorAll('.sq').forEach(el=>el.onclick=()=>onSquare(el.dataset.sq));
+  // Arrastar e soltar + clique: o arrasto usa pointerdown/move/up na
+  // janela (o tabuleiro é reconstruído ao selecionar, por isso os
+  // ouvintes não podem viver só na casa). O clique continua a
+  // funcionar; o arrasto que já tratou o lance marca a hora para o
+  // clique seguinte não repetir o lance.
+  document.querySelectorAll('.sq').forEach(el=>{
+    el.addEventListener('pointerdown',e=>onSquarePointerDown(e,el.dataset.sq));
+    el.onclick=()=>{if(Date.now()-dragHandledAt<400)return;onSquare(el.dataset.sq);};
+  });
+  // Os ouvintes de arrasto vivem na janela e só são ligados uma vez —
+  // renderGame corre a cada lance e não pode somar ouvintes.
+  if(!window._xgDragBound){window._xgDragBound=true;
+    window.addEventListener('pointermove',onSquarePointerMove);
+    window.addEventListener('pointerup',onSquarePointerUp);
+    window.addEventListener('pointercancel',cancelDrag);
+  }
+  // Painel de notação: rever um lance, recolher/mostrar, voltar ao vivo.
+  document.querySelectorAll('.notation [data-ply]').forEach(el=>el.onclick=()=>{const p=+el.dataset.ply;reviewPly=p>=game.moves.length?null:p;render();});
+  const nt=$('#notationToggle');if(nt)nt.onclick=()=>{notationOpen=!notationOpen;render();};
+  const bl=$('#backLive');if(bl)bl.onclick=()=>{reviewPly=null;render();};
+  // Animação do lance novo (a peça desliza da origem ao destino) e
+  // rolagem do painel até o lance atual quando chega lance novo.
+  runMoveAnim();
+  if(game.moves.length!==lastNotationMoves){lastNotationMoves=game.moves.length;const cur=document.querySelector('.notation-list .cur');if(cur)cur.scrollIntoView({block:'nearest'});}
+  // Se há pré-lance guardado e a vez voltou, joga-o sozinho.
+  maybePlayPremove();
   document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});
   const db=$('#drawBtn');if(db)db.onclick=async()=>{await post('/api/draw-offer',{gameId});refreshGame();};
   const rb=$('#resignBtn');if(rb)rb.onclick=async()=>{if(confirm('Desistir da partida?')){if(isBot){const r=await post('/api/bot/resign',{botGameId});game=r.botGame;render();}else{await post('/api/resign',{gameId});refreshGame();}}};
-  const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;render();refreshLobby();};
+  const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;reviewPly=null;premove=null;render();refreshLobby();};
   const ad=$('#accDraw');if(ad)ad.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:true});refreshGame();};
   const dd=$('#decDraw');if(dd)dd.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:false});refreshGame();};
   const rm=$('#rematchBtn');if(rm)rm.onclick=async()=>{const r=await post('/api/rematch',{gameId});game=r.game;if(game.rematchGameId)openGame(game.rematchGameId);else refreshGame();};
   const ab=$('#analyzeBtn');if(ab)ab.onclick=async()=>{await openAnalysis();};
   const gr=$('#goRematch');if(gr)gr.onclick=()=>openGame(game.rematchGameId);
-  $('#backBtn').onclick=()=>{gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;render();refreshLobby();};
+  $('#backBtn').onclick=()=>{gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;reviewPly=null;premove=null;render();refreshLobby();};
 }
 // Lance otimista: aplica o lance no tabuleiro local na hora, sem
 // esperar a volta do servidor — a peça aparece no destino no instante
@@ -586,23 +656,108 @@ function applyMoveLocal(from,to,promotion){
   }
   return true;
 }
+// Peça na casa, na posição ao vivo (não na posição revista).
+function pieceAt(sq){const b=fenBoard(game.fen);return b[8-(+sq[1])]['abcdefgh'.indexOf(sq[0])];}
+function isMyPiece(sq){const p=pieceAt(sq);return !!p&&(game.myColor==='w'?p===p.toUpperCase():p===p.toLowerCase());}
+// Executa um lance (clique, arrastar ou pré-lance): mostra na hora
+// (otimista) e confirma no servidor; se o servidor recusar, repõe.
+async function doMove(from,to){
+  selected=null;legal=[];legalCaptures=[];
+  let promotion;const piece=pieceAt(from);
+  if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
+  if(applyMoveLocal(from,to,promotion)){pendingMove=from+to;render();}
+  try{const r=game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});pendingMove=null;game=game.kind==='bot'?r.botGame:r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}
+  catch(e){pendingMove=null;const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';refreshGame();}
+}
+// Pré-lance: se está guardado e chegou a minha vez, joga sozinho
+// (confere primeiro se continua legal — a posição pode ter mudado).
+async function maybePlayPremove(){
+  if(!premove||!game||game.status!=='active'||!game.myColor||game.turn!==game.myColor)return;
+  const pm=premove;premove=null;
+  try{
+    const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${pm.from}`:`/api/legal?id=${gameId}&from=${pm.from}`);
+    if(r.moves.includes(pm.to))await doMove(pm.from,pm.to);
+    else render();
+  }catch{render();}
+}
+// Arrastar e soltar: começa numa peça própria (mostra os pontinhos),
+// arrasta um fantasma da peça com o dedo/cursor e solta na casa de
+// destino. Um toque sem arrastar comporta-se como clique.
+function onSquarePointerDown(e,sq){
+  if(!game||game.status!=='active'||!game.myColor||reviewPly!=null)return;
+  if(!isMyPiece(sq))return;
+  dragState={from:sq,x:e.clientX,y:e.clientY,dragging:false,ghost:null};
+  if(selected!==sq){selected=sq;legal=[];legalCaptures=[];
+    api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${sq}`:`/api/legal?id=${gameId}&from=${sq}`).then(r=>{if(dragState&&dragState.from===sq){legal=r.moves;legalCaptures=r.captures||[];render();}}).catch(()=>{});
+    render();
+  }
+}
+function onSquarePointerMove(e){
+  if(!dragState)return;
+  if(!dragState.dragging&&Math.hypot(e.clientX-dragState.x,e.clientY-dragState.y)>10){
+    dragState.dragging=true;
+    const g=document.createElement('div');
+    g.className='drag-ghost';g.textContent=PIECES[pieceAt(dragState.from)]||'';
+    document.body.appendChild(g);dragState.ghost=g;
+  }
+  if(dragState.dragging&&dragState.ghost){dragState.ghost.style.left=e.clientX+'px';dragState.ghost.style.top=e.clientY+'px';}
+}
+function onSquarePointerUp(e){
+  if(!dragState)return;
+  const ds=dragState;dragState=null;
+  if(ds.ghost)ds.ghost.remove();
+  if(!ds.dragging)return; // foi um toque: o clique trata
+  dragHandledAt=Date.now();
+  const el=document.elementFromPoint(e.clientX,e.clientY);
+  const to=el&&el.closest?el.closest('.sq')?.dataset.sq:null;
+  if(!to||to===ds.from){onSquare(ds.from);return;}
+  if(legal.includes(to)){
+    if(game.turn!==game.myColor){premove={from:ds.from,to};selected=null;legal=[];legalCaptures=[];render();}
+    else doMove(ds.from,to);
+  } else { selected=null;legal=[];legalCaptures=[];render(); }
+}
+function cancelDrag(){if(dragState&&dragState.ghost)dragState.ghost.remove();dragState=null;}
+// Animação do lance novo: um fantasma da peça desliza da origem ao
+// destino (a peça de destino esconde-se durante os ~180ms).
+function runMoveAnim(){
+  if(!moveAnim||!game||!game.lastMove)return;
+  const anim=moveAnim;moveAnim=null;
+  const board=document.querySelector('.board');if(!board)return;
+  const fromEl=board.querySelector(`[data-sq="${anim.from}"]`);
+  const toEl=board.querySelector(`[data-sq="${anim.to}"]`);
+  if(!fromEl||!toEl)return;
+  const san=game.lastMove.san||'';
+  const mover=game.turn==='w'?'b':'w';
+  const letter=/^[KQRBN]/.test(san)?san[0]:'P';
+  const pc=mover==='w'?letter:letter.toLowerCase();
+  const r0=fromEl.getBoundingClientRect(),r1=toEl.getBoundingClientRect();
+  const ghost=document.createElement('div');
+  ghost.className='drag-ghost';ghost.textContent=PIECES[pc]||'';
+  ghost.style.transition='left .18s ease, top .18s ease';
+  ghost.style.left=(r0.left+r0.width/2)+'px';ghost.style.top=(r0.top+r0.height/2)+'px';
+  document.body.appendChild(ghost);
+  toEl.style.color='transparent';
+  requestAnimationFrame(()=>{ghost.style.left=(r1.left+r1.width/2)+'px';ghost.style.top=(r1.top+r1.height/2)+'px';});
+  setTimeout(()=>{ghost.remove();toEl.style.color='';},200);
+}
 async function onSquare(sq){
-  if(!game||game.status!=='active'||!game.myColor||game.turn!==game.myColor)return;
+  if(!game||game.status!=='active'||!game.myColor)return;
+  if(reviewPly!=null)return; // a rever um lance: usa "▶ Posição atual"
   if(selected&&selected.startsWith('drop:')){
     const piece=selected.slice(5);selected=null;
     try{const r=await post('/api/move',{gameId,drop:piece,to:sq});game=r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}
     return;
   }
   if(selected&&legal.includes(sq)){
-    const from=selected,to=sq;selected=null;legal=[];legalCaptures=[];
-    let promotion;const piece=fenBoard(game.fen)[8-(+from[1])]['abcdefgh'.indexOf(from[0])];
-    if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
-    // Mostra o lance na hora (otimista) e só depois confirma no servidor.
-    if(applyMoveLocal(from,to,promotion)){pendingMove=from+to;render();}
-    try{const r=game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});pendingMove=null;game=game.kind==='bot'?r.botGame:r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}
-    catch(e){pendingMove=null;const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';refreshGame();}
+    const from=selected;
+    // Fora da vez, o lance vira pré-lance: fica guardado e joga
+    // sozinho quando a vez voltar (ver maybePlayPremove).
+    if(game.turn!==game.myColor){premove={from,to:sq};selected=null;legal=[];legalCaptures=[];render();return;}
+    await doMove(from,sq);
     return;
   }
+  // Só se seleciona peça própria; tocar noutra casa limpa a seleção.
+  if(!isMyPiece(sq)){selected=null;legal=[];legalCaptures=[];render();return;}
   selected=sq;
   // Jogo contra o computador: os lances legais vêm do jogo bot
   // (botGameId). Antes o cliente pedia /api/legal?id=null, o servidor
@@ -610,7 +765,7 @@ async function onSquare(sq){
   try{const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${sq}`:`/api/legal?id=${gameId}&from=${sq}`);legal=r.moves;legalCaptures=r.captures||[];}catch{legal=[];legalCaptures=[];}
   render();
 }
-function openGame(id){gameId=id;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}
+function openGame(id){gameId=id;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;reviewPly=null;premove=null;if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}
 let deferredPrompt=null;
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;const b=$('#installBtn');if(b)b.style.display='inline-block';});
 document.addEventListener('click',e=>{if(e.target&&e.target.id==='installBtn'&&deferredPrompt){deferredPrompt.prompt();}});

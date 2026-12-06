@@ -4,7 +4,8 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest } from "./server.js";
+import { Chess } from "chess.js";
 import fs from "node:fs";
 import WebSocket from "ws";
 const BASE = process.env.BASE || "http://localhost:3000";
@@ -608,7 +609,7 @@ try {
   await post("/api/resign", { gameId: capGameId }, capW);
 
   const live = await api("/api/live");
-  check("ao vivo: Mundial Gukesh x Sindarov 3.5 x 5.5", live.world.score.Sindarov === 5.5 && live.world.gamesPlayed === 9);
+  check("ao vivo: Mundial Gukesh x Sindarov 4 x 6 (10 partidas)", live.world.score.Gukesh === 4 && live.world.score.Sindarov === 6 && live.world.gamesPlayed === 10);
 
   const don = await api("/api/donations");
   check("doações: endpoint devolve chave Pix em formato UUID e valores R$2/5/10/25", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(don.pixKey || "") && JSON.stringify(don.amounts) === JSON.stringify([2, 5, 10, 25]));
@@ -730,6 +731,121 @@ try {
   }
   const seqEnd = await api(`/api/bot/game?id=${botSeq.botGame.id}`, { token: t1 });
   check("computador Médio: responde a cada lance do jogador numa sequência de 4 lances", seqMoves >= 8 && (seqEnd.botGame.turn === "w" || seqEnd.botGame.status === "finished"), `lances=${seqMoves} vez=${seqEnd.botGame.turn}`);
+
+  // Stockfish de verdade (JM: foco no jogo contra o computador) — os 3
+  // níveis usam o Stockfish 16 com força limitada; sem ele, o motor
+  // próprio assume. O estado da partida traz fens/lastMove para o
+  // painel de notação e a animação; o /api/legal fora da vez serve o
+  // pré-lance.
+  const START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  const legalUci = (fen, mv) => { const c = new Chess(fen); return c.moves({ verbose: true }).some((m) => m.from === mv.from && m.to === mv.to); };
+  const sfStart = await stockfishBestMove(START, { skill: 20, depth: 8 });
+  check("Stockfish: responde com lance legal na posição inicial", !!sfStart && legalUci(START, sfStart), `lance=${sfStart?.from}${sfStart?.to}`);
+  for (const lvl of ["facil", "medio", "dificil"]) {
+    const mv = await botChooseMove(START, lvl);
+    check(`Stockfish: nível ${lvl} devolve lance legal na posição inicial`, !!mv && legalUci(START, mv), `lance=${mv?.from}${mv?.to}`);
+  }
+  // Mate em 1: só o Difícil tem de o encontrar sempre (o Fácil/Médio
+  // podem falhar — é mesmo essa a diferença de força).
+  const scholarFen = "r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 3";
+  const mateMove = await botChooseMove(scholarFen, "dificil");
+  const mateChess = new Chess(scholarFen); const matePlayed = mateChess.move({ from: mateMove.from, to: mateMove.to, promotion: mateMove.promotion || "q" });
+  check("Stockfish Difícil: acha o mate em 1 (Qxf7#) no mate do pastor", matePlayed.san === "Qxf7#" && mateChess.isCheckmate(), `lance=${matePlayed.san}`);
+  // Dama pendurada: o Difícil come a dama (Torre d1 x d8).
+  const hangingFen = "3q3k/8/5K2/8/8/8/8/3R4 w - - 0 1";
+  const hangMove = await botChooseMove(hangingFen, "dificil");
+  check("Stockfish Difícil: come a dama pendurada em d8 (Txd8)", hangMove.from === "d1" && hangMove.to === "d8", `lance=${hangMove.from}${hangMove.to}`);
+  // Fallback: sem Stockfish, o motor próprio continua a jogar legal nos 3 níveis.
+  disableStockfishForTest();
+  for (const lvl of ["facil", "medio", "dificil"]) {
+    const mv = await botChooseMove(START, lvl);
+    check(`fallback sem Stockfish: nível ${lvl} continua com lance legal (motor próprio)`, !!mv && legalUci(START, mv), `lance=${mv?.from}${mv?.to}`);
+  }
+  const localMate = botChooseMoveLocal(scholarFen, "dificil");
+  const lmChess = new Chess(scholarFen); const lmPlayed = lmChess.move({ from: localMate.from, to: localMate.to });
+  check("fallback: o motor próprio Difícil também acha o mate em 1", lmPlayed.san === "Qxf7#" && lmChess.isCheckmate());
+  enableStockfishForTest();
+  // Estado da partida traz FENs lance a lance e o último lance (painel de notação + animação).
+  const botN = await post("/api/bot/new", { level: "medio", color: "w", timeControl: "none" }, t1);
+  const botN2 = await post("/api/bot/move", { botGameId: botN.botGame.id, from: "e2", to: "e4" }, t1);
+  check("notação: o estado traz fens (posição inicial + cada lance) e lastMove", Array.isArray(botN2.botGame.fens) && botN2.botGame.fens.length === botN2.botGame.moves.length + 1 && botN2.botGame.fens[0] === START && botN2.botGame.lastMove?.san === botN2.botGame.moves[botN2.botGame.moves.length - 1], `fens=${botN2.botGame.fens?.length} lances=${botN2.botGame.moves.length}`);
+  check("notação: gameFens repete a partida e dá o último lance", (() => { const g = gameFens(START, ["e4", "e5", "Nf3"]); return g.fens.length === 4 && g.lastMove.from === "g1" && g.lastMove.to === "f3"; })());
+  // Pré-lance: /api/legal fora da vez devolve os lances da peça do jogador.
+  const pq1 = await post("/api/queue", { timeControl: "none" }, t1);
+  const pq2 = await post("/api/queue", { timeControl: "none" }, t2);
+  check("pré-lance: fila sem relógio casa partida para o teste", pq2.status === "matched" && pq2.gameId);
+  const pqGame = (await api(`/api/game?id=${pq2.gameId}`, { token: t1 })).game;
+  const pqWhiteTok = pqGame.white.id === r1.profile.id ? t1 : t2;
+  const pqBlackTok = pqWhiteTok === t1 ? t2 : t1;
+  await post("/api/move", { gameId: pq2.gameId, from: "e2", to: "e4" }, pqWhiteTok);
+  // Agora é a vez das pretas: as brancas, fora da vez, continuam a ver os lances do cavalo g1.
+  const offTurn = await api(`/api/legal?id=${pq2.gameId}&from=g1`, { token: pqWhiteTok });
+  check("pré-lance: fora da vez, /api/legal devolve os lances da peça do jogador (Ng1: f3/h3)", offTurn.moves.includes("f3") && offTurn.moves.includes("h3"), `lances=${offTurn.moves.join(",")}`);
+  await post("/api/resign", { gameId: pq2.gameId }, pqWhiteTok);
+
+  // Ranking: ponto verde de online e ritmo atual (partida ou fila).
+  // Reutiliza jogadores já registados (u1–u5) para não passar dos 20
+  // do ranking; o offline é uma conta criada agora que nunca entrou —
+  // o registo em si não marca presença, só um pedido autenticado.
+  const uOff = "RankOff" + tag;
+  await post("/api/register", { username: uOff, password: "senha123", country: "Brasil" });
+  const qRank = await post("/api/queue", { timeControl: "5+0" }, t3);
+  check("ranking: jogador entra na fila 5+0 para o teste de ritmo", qRank.status === "queued");
+  await api("/api/me", { token: t5 }); // u5 online, sem jogar
+  await post("/api/queue", { timeControl: "3+0" }, t1);
+  const qmRank = await post("/api/queue", { timeControl: "3+0" }, t2);
+  check("ranking: fila 3+0 casa partida para o teste de ritmo", qmRank.status === "matched" && qmRank.gameId);
+  const lbRank = (await api("/api/lobby", { token: t1 })).leaderboard;
+  const rankByName = (n) => lbRank.find((p) => p.name === n);
+  check("ranking: jogador na fila mostra online e o ritmo da fila (Blitz 5+0)", rankByName(u3)?.online === true && rankByName(u3)?.currentRhythm === "Blitz 5+0", `online=${rankByName(u3)?.online} ritmo=${rankByName(u3)?.currentRhythm}`);
+  check("ranking: jogador em partida mostra online e o ritmo da partida (Blitz 3+0)", rankByName(u1)?.online === true && rankByName(u1)?.currentRhythm === "Blitz 3+0" && rankByName(u2)?.currentRhythm === "Blitz 3+0", `u1=${rankByName(u1)?.currentRhythm} u2=${rankByName(u2)?.currentRhythm}`);
+  check("ranking: jogador online sem jogar mostra online e sem ritmo", rankByName(u5)?.online === true && rankByName(u5)?.currentRhythm === null, `online=${rankByName(u5)?.online} ritmo=${rankByName(u5)?.currentRhythm}`);
+  check("ranking: jogador offline não tem ponto verde nem ritmo", rankByName(uOff)?.online === false && rankByName(uOff)?.currentRhythm === null, `online=${rankByName(uOff)?.online} ritmo=${rankByName(uOff)?.currentRhythm}`);
+  check("ranking: a página mostra o ponto verde e o ritmo no ranking", home.includes("🟢") && home.includes("currentRhythm"));
+  await post("/api/resign", { gameId: qmRank.gameId }, t1);
+  await post("/api/leave-queue", {}, t3);
+
+  // Paridade com a versão Muse (regra do Kaique: interface idêntica).
+  // Abas com os mesmos rótulos e ordem da versão Muse, incluindo "Sair".
+  check("paridade: abas iguais às da versão Muse (Jogar, Treino, Torneios, Ao Vivo, Migração, Doações, Perfil, Sair)", home.includes("♟ Jogar") && home.includes("🎯 Treino") && home.includes("🏆 Torneios") && home.includes("🔴 Ao Vivo") && home.includes("🔗 Migração") && home.includes("❤️ Doações") && home.includes("Perfil") && home.includes("Sair"));
+  // Login: herói e marcadores iguais aos da versão Muse; a linha do
+  // fundador continua só o nome e não há Pix no login.
+  check("paridade: login tem o herói e os 4 marcadores da versão Muse", home.includes("Bem-vindo ao Xeque Global") && home.includes("Partidas ao vivo contra jogadores do Brasil e do mundo") && home.includes("Treino diário com problemas") && home.includes("Mundial ao vivo — acompanhe o Campeonato Mundial lance a lance"));
+  // Saguão: título e selo "N na fila · M ao vivo" como na versão Muse.
+  check("paridade: saguão tem o título e o selo de fila/ao vivo", home.includes("Saguão do Xeque Global") && home.includes("na fila") && home.includes("ao vivo"));
+  // Ranking: título, cartões de titulações, progresso e editar perfil.
+  check("paridade: ranking tem os cartões de titulações e o progresso de Elo", home.includes("Ranking global do Xeque Global") && home.includes("Titulações") && home.includes("Xeque Mestre Nacional") && home.includes("Xeque Grande Mestre") && home.includes("faltam") && home.includes("Editar meu perfil"));
+  // Notação: painel "Lances" e botão "▶ Posição atual" como na versão Muse.
+  check("paridade: painel de notação chama-se Lances e volta com Posição atual", home.includes("<b>Lances</b>") && home.includes("▶ Posição atual"));
+  // Jogo contra o computador: cabeçalho com nível e ritmo + treino sem Elo.
+  check("paridade: jogo contra o computador mostra nível, ritmo e treino sem Elo", home.includes("Contra o computador") && home.includes("Partida de treino — não vale Elo e não entra no ranking") && home.includes("deixa passar boas chances") && home.includes("Desafio de verdade"));
+  // Ao Vivo (prioridade): placar certo após a partida 10 — Sindarov
+  // venceu as partidas 5 e 6 e lidera 6–4; a 11ª é a 2026-12-07.
+  const livePar = await api("/api/live", { token: t1 });
+  check("paridade: Ao Vivo tem o placar certo (Gukesh 4 x 6 Sindarov, 10 partidas)", livePar.world?.score?.Gukesh === 4 && livePar.world?.score?.Sindarov === 6 && livePar.world?.gamesPlayed === 10, `placar=${livePar.world?.score?.Gukesh}x${livePar.world?.score?.Sindarov} partidas=${livePar.world?.gamesPlayed}`);
+  check("paridade: Ao Vivo tem os resultados certos (Sindarov venceu as partidas 5 e 6)", Array.isArray(livePar.world?.results) && livePar.world.results.length === 10 && livePar.world.results[4] === "1-0" && livePar.world.results[5] === "0-1" && livePar.world.results[9] === "1/2-1/2", `resultados=${livePar.world?.results?.join(",")}`);
+  check("paridade: Ao Vivo indica a próxima partida 11 a 2026-12-07 com Sindarov de brancas", (livePar.world?.nextGame || "").includes("Partida 11") && (livePar.world?.nextGame || "").includes("2026-12-07"));
+  check("paridade: Ao Vivo tem os links da transmissão do Lichess e da FIDE", (livePar.world?.broadcastUrl || "").includes("lichess.org/broadcast") && (livePar.world?.fideUrl || "").includes("fide.com"));
+  check("paridade: Ao Vivo lista outros torneios ao vivo (sem o Mundial)", Array.isArray(livePar.otherTournaments) && livePar.otherTournaments.length >= 1 && !livePar.otherTournaments.some((t) => (t.name || "").includes("World Chess Championship")) && livePar.otherTournaments.every((t) => t.name && t.url), `outros=${livePar.otherTournaments?.length}`);
+  check("paridade: outros torneios ao vivo incluem o London Chess Classic", livePar.otherTournaments.some((t) => (t.name || "").includes("London Chess Classic")));
+  // Mapeamento da API de broadcasts (função pura, com dados falsos).
+  clearOtherLiveCacheForTest();
+  const fakeTop = await getOtherLiveTournaments(async () => ({ active: [{ tour: { slug: "fide-world-chess-championship-2026", name: "FIDE World Chess Championship 2026", url: "https://lichess.org/broadcast/x" }, round: { name: "Game 11" } }, { tour: { slug: "torneio-teste", name: "Torneio Teste", info: { location: "Lisboa" }, url: "https://lichess.org/broadcast/teste" }, round: { name: "Round 1" } }] }));
+  check("paridade: getOtherLiveTournaments tira o Mundial e mapeia nome/rodada/local/URL", fakeTop.length === 1 && fakeTop[0].name === "Torneio Teste" && fakeTop[0].round === "Round 1" && fakeTop[0].location === "Lisboa");
+  clearOtherLiveCacheForTest();
+  const fallbackTop = await getOtherLiveTournaments(async () => { throw new Error("sem rede"); });
+  check("paridade: sem rede, os outros torneios voltam à lista dos últimos conhecidos", fallbackTop.some((t) => (t.name || "").includes("London Chess Classic")));
+  check("paridade: a página tem o cartão de outros torneios ao vivo", home.includes("Outros torneios ao vivo") && home.includes("Transmissão no Lichess") && home.includes("Site oficial da FIDE"));
+  // Perfil: editar nome e país (conta logada), como na versão Muse.
+  const profBefore = (await api("/api/me", { token: t1 })).profile;
+  const profEdit = await post("/api/profile", { name: profBefore.name, country: "Portugal" }, t1);
+  check("paridade: perfil logado edita o país", profEdit.profile?.country === "Portugal");
+  const profDup = await post("/api/profile", { name: u2, country: "Portugal" }, t1).then(() => false).catch(() => true);
+  check("paridade: perfil não aceita nome de outro jogador", profDup);
+  const profShort = await post("/api/profile", { name: "X", country: "Portugal" }, t1).then(() => false).catch(() => true);
+  check("paridade: perfil não aceita nome com 1 letra", profShort);
+  await post("/api/profile", { name: profBefore.name, country: "Brasil" }, t1);
+  check("paridade: a página tem o formulário de editar perfil", home.includes("Editar perfil") && home.includes("Guardar perfil"));
 
   // Jogar sem cadastro (visitante): contra o computador sem conta nem
   // login, identificado só pelo guestId do aparelho. Sem criar jogador,
