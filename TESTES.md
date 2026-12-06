@@ -2,7 +2,7 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 25/25 testes passaram
+## Resultado: 90/90 testes passaram
 
 - Saúde da API, registro de 2 jogadores, login com senha errada recusado.
 - Fundador "Kaique" começa com 2500 Elo e título XGM.
@@ -17,6 +17,12 @@ Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
   (fonte `api-oficial-lichess`); vincular conta gerou problemas personalizados.
 - Recuperação de senha: código de 6 dígitos gerado, recuperação cria nova
   senha e entra, login com a nova senha funciona, reuso do código recusado.
+- Persistência (Postgres): `/api/health` diz onde grava (`postgres` com
+  `DATABASE_URL`, senão `data.json`); save/load numa base simulada não
+  perde players, Elo, vitórias/empates/derrotas, jogos e torneios; o
+  upsert atualiza a mesma linha sem duplicar o estado. Sem `DATABASE_URL`
+  o servidor usa `data.json` como antes; com `DATABASE_URL` inalcançável
+  ele avisa no log, arranca na mesma e continua com `data.json`.
 
 ## Testes extras (manuais, via script)
 
@@ -39,4 +45,8 @@ Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
   Chess.com tem fallback com os últimos dados conhecidos de
   ShikamaruNara100 (blitz 1555).
 - Envio para a App Store / Google Play: não feito — ver `APP-STORE.md`.
-- Persistência: `data.json` é efêmero no plano free do Render.
+- Persistência com um Postgres real (Neon): o código foi testado com
+  uma base simulada e com o fallback para `data.json`, mas ainda falta
+  criar o projeto no Neon, pôr a `DATABASE_URL` no Render e confirmar
+  no site ao vivo que `/api/health` diz `storage: "postgres"` e que as
+  contas sobrevivem a um redeploy. Ver `LEIA-ME.md`, seção 2.

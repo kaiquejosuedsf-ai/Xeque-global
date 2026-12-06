@@ -3,7 +3,9 @@
 // NÃO depende do SDK do Muse. Um único processo: serve o app (public/),
 // a API REST (/api/*) e o WebSocket ao vivo (/ws).
 // Login com senha: PBKDF2 + sal, nunca texto claro. Sessões por token.
-// Persistência: data.json (efêmero no plano free do Render — ver LEIA-ME.md).
+// Persistência: Postgres (Neon, plano free) quando DATABASE_URL está
+// definida; sem ela, data.json (efêmero no plano free do Render — ver
+// LEIA-ME.md). A DATABASE_URL nunca é guardada em ficheiro nem em log.
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -54,11 +56,89 @@ function ensureFounderRating(p) {
 }
 
 // ---------- persistência ----------
+// Banco de verdade (Postgres/Neon) quando DATABASE_URL está definida;
+// sem ela, continua no data.json (efémero no plano free do Render).
+// O estado inteiro vive numa só linha: xeque_state (id=1, data jsonb).
+// Na primeira vez com Postgres vazio, importa o data.json local, se existir.
+const DATABASE_URL = process.env.DATABASE_URL || "";
+const IS_MAIN = process.argv[1] === fileURLToPath(import.meta.url);
 let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], botGames: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1, nextBotGameId: 1 };
+function normalizeDb() {
+  for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames"]) if (!Array.isArray(db[k])) db[k] = [];
+  if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
+}
 try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
-for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames"]) if (!Array.isArray(db[k])) db[k] = [];
-if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
-function save() { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }
+normalizeDb();
+
+// Funções do banco, exportadas para os testes: recebem um pool (real ou
+// simulado) e guardam/carregam o estado inteiro numa só linha (id=1).
+export async function ensureStateTable(pool) {
+  await pool.query("CREATE TABLE IF NOT EXISTS xeque_state (id int PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())");
+}
+export async function loadStateFromPool(pool) {
+  const { rows } = await pool.query("SELECT data FROM xeque_state WHERE id = 1");
+  return rows.length ? rows[0].data : null;
+}
+export async function saveStateToPool(pool, state) {
+  await pool.query(
+    "INSERT INTO xeque_state (id, data, updated_at) VALUES (1, $1::jsonb, now()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+    [JSON.stringify(state)]
+  );
+}
+
+let pgPool = null;
+let pgSaveChain = Promise.resolve();
+// Neon exige SSL (a connection string traz sslmode=require). Localhost ou
+// outro Postgres sem sslmode não usa SSL.
+function pgSslConfig() {
+  try {
+    const u = new URL(DATABASE_URL);
+    const sslmode = u.searchParams.get("sslmode");
+    if (sslmode === "disable") return false;
+    if (sslmode || u.hostname.endsWith("neon.tech")) return { rejectUnauthorized: false };
+  } catch {}
+  return undefined;
+}
+async function initStore() {
+  if (!DATABASE_URL) return; // modo data.json, como hoje
+  try {
+    const { Pool } = await import("pg");
+    const pool = new Pool({ connectionString: DATABASE_URL, ssl: pgSslConfig(), connectionTimeoutMillis: 8000, statement_timeout: 10000 });
+    await Promise.race([
+      (async () => {
+        await pool.query("SELECT 1");
+        await ensureStateTable(pool);
+        const saved = await loadStateFromPool(pool);
+        if (saved && typeof saved === "object") {
+          db = { ...db, ...saved };
+          normalizeDb();
+        } else {
+          // Primeira vez com Postgres vazio: importa o data.json local.
+          await saveStateToPool(pool, db);
+        }
+      })(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("tempo esgotado a ligar ao Postgres")), 12000)),
+    ]);
+    pgPool = pool;
+    console.log("[xeque] persistência: Postgres (DATABASE_URL)");
+  } catch (e) {
+    // Banco inalcançável não pode derrubar o site: continua com data.json.
+    console.error("[xeque] não consegui ligar ao Postgres, a usar data.json:", e.message);
+    pgPool = null;
+  }
+}
+export function storageMode() { return pgPool ? "postgres" : "data.json"; }
+function save() {
+  if (pgPool) {
+    // Grava em fila, por ordem: cada escrita grava o estado atual, por
+    // isso uma escrita atrasada nunca apaga uma mais recente.
+    pgSaveChain = pgSaveChain
+      .then(() => saveStateToPool(pgPool, db))
+      .catch((e) => console.error("[xeque] não consegui gravar no Postgres:", e.message));
+    return;
+  }
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {}
+}
 
 // ---------- senha: PBKDF2 + sal (nunca texto claro) ----------
 function hashPassword(pw, salt = crypto.randomBytes(16).toString("hex")) {
@@ -494,7 +574,7 @@ async function fetchJson(url, timeoutMs = 8000) {
   finally { clearTimeout(t); }
 }
 const routes = {
-  "GET /api/health": () => ({ ok: true, app: "Xeque Global", players: db.players.length, games: db.games.length, queue: db.queue.length, tournaments: db.tournaments.length }),
+  "GET /api/health": () => ({ ok: true, app: "Xeque Global", players: db.players.length, games: db.games.length, queue: db.queue.length, tournaments: db.tournaments.length, storage: storageMode() }),
   "GET /api/donations": () => ({ pixKey: DONATION_PIX_KEY, amounts: DONATION_AMOUNTS, note: "Doação voluntária — não dá nenhuma vantagem no jogo. Ajuda a melhorar o Xeque Global." }),
   "GET /api/me": ({ q, body, headers }) => {
     const me = authPlayer({ q, body, headers });
@@ -1055,4 +1135,16 @@ wss.on("connection", (ws) => {
 });
 // Só escuta a porta quando o arquivo é o programa principal; ao importar
 // as funções de Elo nos testes, o servidor não sobe junto.
-if (process.argv[1] === fileURLToPath(import.meta.url)) server.listen(PORT, () => console.log(`Xeque Global (app) em http://localhost:${PORT}`));
+if (IS_MAIN) {
+  // No redeploy o Render manda SIGTERM: espera a última gravação no
+  // Postgres terminar antes de sair, para não perder o estado.
+  const shutdown = async () => {
+    try { await pgSaveChain; } catch {}
+    try { if (pgPool) await pgPool.end(); } catch {}
+    process.exit(0);
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
+  await initStore();
+  server.listen(PORT, () => console.log(`Xeque Global (app) em http://localhost:${PORT}`));
+}

@@ -26,8 +26,43 @@ Primeiro, o app precisa estar num link público. O jeito grátis é o Render:
 **Atenção:** no plano gratuito o servidor dorme após 15 minutos sem
 uso. No primeiro acesso ele demora cerca de 1 minuto para acordar —
 é normal, é só esperar. Os dados (contas, Elo) ficam num arquivo
-`data.json` que pode ser apagado se o servidor reiniciar. Para o teste
-está ótimo; para o app de verdade, o próximo passo é um banco de dados.
+`data.json` que é apagado a cada atualização do site. Para o teste
+está ótimo; para o app de verdade, use o banco de dados da seção 2
+abaixo — com ele, nada se perde nas atualizações.
+
+## 2. Banco de dados de verdade (Postgres no Neon, grátis)
+
+Sem banco, cada atualização do site no Render apaga as contas, o Elo,
+as vitórias/empates/derrotas, as partidas e os torneios. Com o banco,
+tudo fica gravado e sobrevive às atualizações.
+
+O banco é o **Neon** (Postgres na nuvem, plano free): 1 GB por projeto,
+100 CU-hours por mês, sem limite de tempo e sem cartão de crédito. O
+banco dorme após 5 minutos sem uso e acorda sozinho na próxima
+consulta. Você precisa criar a conta — a Muse não cria conta no Neon
+no seu nome.
+
+1. Abra **neon.tech** e crie a conta com o seu login do Google.
+2. Crie um projeto novo (escolha a região mais perto, por exemplo
+   US East). Dê o nome que quiser, por exemplo `xeque-global`.
+3. Na tela do projeto, copie a **connection string** (começa com
+   `postgres://...` e tem `sslmode=require` no fim). Ela é a senha do
+   banco: **nunca mande ela em chat** nem cole em nenhum arquivo.
+4. No Render, abra o serviço `xeque-global` → **Environment** →
+   **Add Environment Variable**: chave `DATABASE_URL`, valor = a
+   connection string que você copiou. Salve — o Render reinicia o
+   site sozinho com o banco ligado.
+5. Pronto: a partir daí o site grava tudo no Postgres (tabela
+   `xeque_state`, uma só linha com o estado inteiro). Dá para ver
+   em que modo o site está em `https://xeque-global.onrender.com/api/health`,
+   no campo `storage`: `"postgres"` ou `"data.json"`.
+
+Sem a `DATABASE_URL`, o site continua a funcionar do jeito de antes,
+só com o `data.json` (efémero). Na primeira vez que o site liga com o
+banco vazio, ele importa o `data.json` local, se existir — no Render
+o arquivo já começa vazio, por isso depois de ligar o banco cada
+jogador precisa criar a conta uma vez; depois disso, a conta fica
+gravada para sempre.
 
 ### B. Instalar como app no celular (PWA)
 
@@ -42,13 +77,13 @@ está ótimo; para o app de verdade, o próximo passo é um banco de dados.
 ```bash
 npm install
 npm start        # abre http://localhost:3000
-npm test         # roda os 25 testes automáticos
+npm test         # roda os 90 testes automáticos
 ```
 
 Para testar com 2 jogadores no computador, abra o site em 2 navegadores
 (ou numa aba anônima): crie 2 contas, entre na fila no mesmo ritmo e jogue.
 
-## 2. Como funciona o login (e se esquecer a senha)
+## 3. Como funciona o login (e se esquecer a senha)
 
 - Para entrar, use **nome de usuário + senha**.
 - Tem um olhinho (👁️) em cada campo de senha para ver o que você digitou.
@@ -61,7 +96,7 @@ Para testar com 2 jogadores no computador, abra o site em 2 navegadores
 - Conta antiga sem senha: na primeira vez, o app pede para você criar
   uma senha para proteger a conta. Seu Elo e seu perfil não se perdem.
 
-## 3. Levar para a App Store (iPhone)
+## 4. Levar para a App Store (iPhone)
 
 O app **ainda não está** na App Store. O passo a passo e o checklist
 completo estão em `APP-STORE.md`. Resumo:
@@ -77,14 +112,14 @@ completo estão em `APP-STORE.md`. Resumo:
    precisa passar pelo sistema de compras da Apple (In-App Purchase).
    Decida isso antes de enviar (ver `APP-STORE.md`).
 
-## 4. Google Play Store (Android)
+## 5. Google Play Store (Android)
 
 Você também quer publicar no Google Play. Quando o app estiver pronto
 para enviar, **a Muse vai pedir o acesso por um fluxo seguro** e você
 passa seu login do Google por esse fluxo. **Não envie sua senha em chat**
 — nem aqui, nem em nenhuma conversa.
 
-## 5. O que tem no app
+## 6. O que tem no app
 
 - Jogar online: lobby, fila, relógio, Elo, ranking e títulos
   (XMN 2100, XCM 2200, XM 2300, XMI 2400, XGM 2500; Kaique, fundador, 2500).
@@ -97,14 +132,14 @@ passa seu login do Google por esse fluxo. **Não envie sua senha em chat**
   GMKaiqueMG) só com o nome de usuário — sem senha de lá. O Xeque Global
   não é afiliado ao Lichess nem ao Chess.com.
 
-## 6. Arquivos importantes
+## 7. Arquivos importantes
 
 | Arquivo | Para quê |
 |---|---|
 | `server.js` | O servidor do app (Node.js + WebSocket) |
 | `public/index.html` | O app que aparece no celular |
 | `public/manifest.webmanifest` | Faz o app ser instalável |
-| `render.yaml` | Deploy no Render gratuito |
+| `render.yaml` | Deploy no Render gratuito (declara a variável `DATABASE_URL`, que você preenche no painel do Render — ver seção 2) |
 | `capacitor.config.json` | Empacotar para iOS/Android |
 | `test.js` | Testes automáticos |
 | `APP-STORE.md` | Checklist da App Store e do Google Play |

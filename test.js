@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool } from "./server.js";
 const BASE = process.env.BASE || "http://localhost:3000";
 const results = [];
 function check(name, ok, detail = "") { results.push({ name, ok, detail }); console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? " — " + detail : ""}`); }
@@ -21,6 +21,44 @@ let t1, t2, gameId;
 try {
   const h = await api("/api/health");
   check("saúde /api/health", h.ok === true, `jogadores=${h.players}`);
+  check("persistência: /api/health diz onde grava (postgres com DATABASE_URL, senão data.json)", h.storage === "postgres" || h.storage === "data.json", `storage=${h.storage}`);
+
+  // Banco de dados (Postgres): o estado inteiro vive numa só linha
+  // xeque_state (id=1, data jsonb). Não há Postgres real neste ambiente,
+  // por isso o round-trip é verificado com um pool simulado que executa
+  // o mesmo SQL (CREATE TABLE / SELECT / INSERT ... ON CONFLICT).
+  class FakePool {
+    constructor() { this.rows = new Map(); }
+    async query(text, params) {
+      if (text.includes("CREATE TABLE")) return { rows: [] };
+      if (text.includes("SELECT data FROM xeque_state")) {
+        const d = this.rows.get(1);
+        return { rows: d === undefined ? [] : [{ data: d }] };
+      }
+      if (text.includes("INSERT INTO xeque_state")) {
+        this.rows.set(1, JSON.parse(params[0]));
+        return { rows: [] };
+      }
+      throw new Error("query inesperada no FakePool: " + text);
+    }
+  }
+  const fakeState = {
+    players: [{ id: 1, name: "Kaique", rating: 2500, wins: 3, draws: 1, losses: 0, country: "Brasil" }, { id: 2, name: "Ana", rating: 1240, wins: 1, draws: 1, losses: 2, country: "Brasil" }],
+    games: [{ id: 1, whiteId: 1, blackId: 2, result: "1-0", whiteDelta: 5, blackDelta: -5 }],
+    tournaments: [{ id: 1, name: "Torneio Mensal", players: [1, 2], status: "inscricoes" }],
+    challenges: [], botGames: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], puzzleSolves: [], queue: [],
+    nextPlayerId: 3, nextGameId: 2, nextQueueId: 1, nextTournamentId: 2, nextChallengeId: 1, nextBotGameId: 1,
+  };
+  const fakePool = new FakePool();
+  await ensureStateTable(fakePool);
+  check("banco: tabela vazia devolve null na primeira vez", (await loadStateFromPool(fakePool)) === null);
+  await saveStateToPool(fakePool, fakeState);
+  const loadedState = await loadStateFromPool(fakePool);
+  check("banco: save/load não perde players, Elo, vitórias/empates/derrotas, jogos e torneios", JSON.stringify(loadedState) === JSON.stringify(fakeState), `players=${loadedState?.players?.length} jogos=${loadedState?.games?.length} torneios=${loadedState?.tournaments?.length}`);
+  fakeState.players[0].rating = 2510; fakeState.players[0].wins = 4;
+  await saveStateToPool(fakePool, fakeState);
+  const loadedState2 = await loadStateFromPool(fakePool);
+  check("banco: upsert atualiza a mesma linha (não duplica o estado)", loadedState2.players[0].rating === 2510 && loadedState2.players[0].wins === 4 && loadedState2.players.length === 2, `Elo=${loadedState2.players[0].rating} ${loadedState2.players[0].wins}V`);
 
   // Matemática do Elo — K da FIDE por jogador: K=40 para jogador novo (menos
   // de 30 partidas), depois K=20 com Elo < 2400 e K=10 com Elo >= 2400.

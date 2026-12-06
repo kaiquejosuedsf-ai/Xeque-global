@@ -6,3 +6,8 @@ services:
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /api/health
+    envVars:
+      # Banco de dados (Neon, grátis) — preencher no painel do Render.
+      # Sem esta variável o site usa data.json (efémero). Ver LEIA-ME.md, seção 2.
+      - key: DATABASE_URL
+        sync: false
