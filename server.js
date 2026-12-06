@@ -22,6 +22,7 @@ const PORT = Number(process.env.PORT || 3000);
 export const TIME_CONTROLS = {
   "1+0": { initialMs: 60_000, incrementMs: 0, label: "Bullet 1+0" },
   "2+1": { initialMs: 120_000, incrementMs: 1_000, label: "Bullet 2+1" },
+  "3+0": { initialMs: 180_000, incrementMs: 0, label: "Blitz 3+0" },
   "3+2": { initialMs: 180_000, incrementMs: 2_000, label: "Blitz 3+2" },
   "5+0": { initialMs: 300_000, incrementMs: 0, label: "Blitz 5+0" },
   "5+3": { initialMs: 300_000, incrementMs: 3_000, label: "Blitz 5+3" },
@@ -312,12 +313,13 @@ function fenDrop(fen, piece, color, square) {
   if (parts[1] === "w") parts[5] = String(Number(parts[5] || 1) + 1);
   return parts.join(" ");
 }
-function newGame(whiteId, blackId, tcKey, opts = {}) {
+function newGame(whiteId, blackId, tcKey, opts = {}, state = db) {
   const tc = TIME_CONTROLS[tcKey] || TIME_CONTROLS["5+0"];
   const now = Date.now();
   const fen = opts.variant === "chess960" ? random960Fen() : new Chess().fen();
-  return { id: db.nextGameId++, whiteId, blackId, timeControl: tcKey, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, createdAt: now, updatedAt: now };
+  return { id: state.nextGameId++, whiteId, blackId, timeControl: tcKey, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, initialFen: fen, createdAt: now, updatedAt: now };
 }
+function playerByIdIn(state, id) { return state.players.find((p) => p.id === id) || null; }
 function toGameState(gameIn, me) {
   const game = settleTimeout(gameIn);
   const white = playerById(game.whiteId), black = playerById(game.blackId);
@@ -421,8 +423,8 @@ function pairSwiss(players, history) {
   }
   return pairs;
 }
-function startTournamentRound(t) {
-  const players = t.players.map((id) => ({ id, points: t.standings[id] || 0, rating: playerById(id)?.rating || 1200 }));
+function startTournamentRound(t, state = db) {
+  const players = t.players.map((id) => ({ id, points: t.standings[id] || 0, rating: playerByIdIn(state, id)?.rating || 1200 }));
   let pairs = [];
   if (t.format === "mata-mata") {
     const seeded = [...players].sort((a, b) => b.rating - a.rating);
@@ -437,14 +439,16 @@ function startTournamentRound(t) {
   t.currentRound = (t.currentRound || 0) + 1;
   t.pairings = pairs.map(([a, b]) => ({ whiteId: a.id, blackId: b.id, gameId: null }));
   for (const p of t.pairings) {
-    const g = newGame(p.whiteId, p.blackId, t.timeControl, { tournamentId: t.id, round: t.currentRound });
-    db.games.push(g); p.gameId = g.id;
+    const g = newGame(p.whiteId, p.blackId, t.timeControl, { tournamentId: t.id, round: t.currentRound }, state);
+    state.games.push(g); p.gameId = g.id;
     t.history = t.history || {};
     (t.history[p.whiteId] = t.history[p.whiteId] || []).push(p.blackId);
     (t.history[p.blackId] = t.history[p.blackId] || []).push(p.whiteId);
   }
   t.status = "em-andamento";
-  save();
+  // Quem chama grava (o endpoint de começar, o join e a atualização
+  // após o fim de uma partida já chamam save()); aqui não se grava para
+  // a função poder ser usada com um estado de teste sem tocar no disco.
 }
 function updateTournamentAfterGame(game) {
   const t = db.tournaments.find((x) => x.id === game.tournamentId);
@@ -475,6 +479,77 @@ function updateTournamentAfterGame(game) {
     }
   }
   save();
+}
+
+// ---------- Torneios automáticos de hora em hora ----------
+// A cada hora cheia o servidor cria 7 torneios (Suíço, 8 vagas): Bullet
+// 1+0, Blitz 3+0 (o ritmo que mais jogam), Blitz 3+2, Blitz 5+0,
+// Rápidas 10+5, Chess960 Blitz 3+2 e Australiana Blitz 5+0. As
+// inscrições ficam abertas desde a criação até a hora de início: o lote
+// da hora H é criado na hora cheia anterior (H-1) e começa em H com quem
+// se inscreveu (mínimo 4 jogadores); com menos de 4, é cancelado. Se
+// encher antes, começa antes quando cheio, como os torneios manuais.
+// Chave de idempotência por hora + tipo (ex. "2026-12-06T18-bullet-1+0"):
+// criar duas vezes para a mesma hora não duplica nada. Ao arrancar, o
+// servidor recria o lote da hora corrente se faltar e resolve os lotes
+// cuja hora já passou — por isso um reinício/redeploy não perde a hora.
+// O plano free do Render dorme o processo, por isso o mesmo acerto
+// também corre a cada leitura de GET /api/tournaments (o temporizador
+// sozinho não bastaria: enquanto dorme, ele não dispara).
+export const HOURLY_TOURNAMENTS = [
+  { key: "bullet-1+0", name: "Bullet 1+0", timeControl: "1+0", variant: "padrao" },
+  { key: "blitz-3+0", name: "Blitz 3+0", timeControl: "3+0", variant: "padrao" },
+  { key: "blitz-3+2", name: "Blitz 3+2", timeControl: "3+2", variant: "padrao" },
+  { key: "blitz-5+0", name: "Blitz 5+0", timeControl: "5+0", variant: "padrao" },
+  { key: "rapidas-10+5", name: "Rápidas 10+5", timeControl: "10+5", variant: "padrao" },
+  { key: "chess960-3+2", name: "Chess960 Blitz 3+2", timeControl: "3+2", variant: "chess960" },
+  { key: "australiana-5+0", name: "Australiana Blitz 5+0", timeControl: "5+0", variant: "australiana" },
+];
+export function hourStartMs(ts) { return Math.floor(ts / 3600000) * 3600000; }
+export function nextHourMs(ts) { return hourStartMs(ts) + 3600000; }
+// Hora de início em Brasília, só para o nome do torneio (a contagem
+// decrescente no cliente usa o startsAt em milissegundos).
+function hourLabelBrasilia(ts) {
+  return new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", hour12: false }).format(new Date(ts));
+}
+// Cria os 7 torneios que começam em `startsAt` (uma hora cheia). Não
+// grava por si: quem chama grava. Devolve quantos foram criados.
+export function createHourlyTournaments(state, startsAt) {
+  const hourKey = new Date(startsAt).toISOString().slice(0, 13); // "2026-12-06T18"
+  const hourLabel = hourLabelBrasilia(startsAt);
+  let created = 0;
+  for (const spec of HOURLY_TOURNAMENTS) {
+    const autoKey = `${hourKey}-${spec.key}`;
+    if (state.tournaments.some((t) => t.autoKey === autoKey)) continue;
+    state.tournaments.push({ id: state.nextTournamentId++, name: `${spec.name} · ${hourLabel}h`, format: "suico", variant: spec.variant, timeControl: spec.timeControl, spots: 8, players: [], creatorId: null, status: "inscricoes", standings: {}, history: {}, currentRound: 0, pairings: [], championId: null, createdAt: Date.now(), startsAt, auto: true, autoKey });
+    created++;
+  }
+  return created;
+}
+// Na hora de início: começa quem tem 4 ou mais inscritos; com menos de
+// 4, cancela o torneio daquela hora. Torneios manuais (sem `auto`) não
+// são tocados. Não grava por si: quem chama grava.
+export function settleHourlyTournaments(state, nowMs) {
+  let started = 0, cancelled = 0;
+  for (const t of state.tournaments) {
+    if (!t.auto || t.status !== "inscricoes" || !t.startsAt || t.startsAt > nowMs) continue;
+    if (t.players.length >= 4) { startTournamentRound(t, state); started++; }
+    else { t.status = "cancelado"; cancelled++; }
+  }
+  return { started, cancelled };
+}
+// Acerto completo: resolve os lotes cuja hora já passou e garante o lote
+// da próxima hora cheia. Devolve true se alguma coisa mudou (e aí quem
+// chama grava, no Postgres ou no data.json).
+export function ensureHourlyTournaments(state = db) {
+  const now = Date.now();
+  const { started, cancelled } = settleHourlyTournaments(state, now);
+  const created = createHourlyTournaments(state, nextHourMs(now));
+  return started + cancelled + created > 0;
+}
+function scheduleHourlyTournaments() {
+  const tick = () => { if (ensureHourlyTournaments()) save(); };
+  setTimeout(() => { tick(); setInterval(tick, 3600000); }, nextHourMs(Date.now()) - Date.now());
 }
 
 // ---------- Desafio direto ----------
@@ -578,6 +653,120 @@ function botApplyMove(bg, move) {
   const over = botGameOver(chess, moverColor);
   if (over) { bg.status = "finished"; bg.result = over.result; bg.endReason = over.reason; }
   return played;
+}
+
+// ---------- Análise de partida (avaliação leve, sem motor externo) ----------
+// Avaliação própria: material + tabelas de posição, 1 lance + capturas.
+// Não é um Stockfish: é uma estimativa — apanha perda de material,
+// peças penduradas e mates em 1, mas pode falhar sacrifícios profundos
+// (um sacrifício que só ganha 2 lances depois pode parecer erro).
+// A precisão segue a perda média de avaliação por lance: quanto menor a
+// perda, maior a precisão.
+const MATE_SCORE = 100000;
+// Tabelas de posição (centipawns, do ponto de vista das brancas, fileira
+// 0 = 8ª fileira). Para as pretas, o índice é espelhado (7-r).
+const PST = {
+  p: [0,0,0,0,0,0,0,0, 50,50,50,50,50,50,50,50, 10,10,20,30,30,20,10,10, 5,5,10,25,25,10,5,5, 0,0,0,20,20,0,0,0, 5,-5,-10,0,0,-10,-5,5, 5,10,10,-20,-20,10,10,5, 0,0,0,0,0,0,0,0],
+  n: [-50,-40,-30,-30,-30,-30,-40,-50, -40,-20,0,0,0,0,-20,-40, -30,0,10,15,15,10,0,-30, -30,5,15,20,20,15,5,-30, -30,0,15,20,20,15,0,-30, -30,5,10,15,15,10,5,-30, -40,-20,0,5,5,0,-20,-40, -50,-40,-30,-30,-30,-30,-40,-50],
+  b: [-20,-10,-10,-10,-10,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,5,10,10,5,0,-10, -10,5,5,10,10,5,5,-10, -10,0,10,10,10,10,0,-10, -10,10,10,10,10,10,10,-10, -10,5,0,0,0,0,5,-10, -20,-10,-10,-10,-10,-10,-10,-20],
+  r: [0,0,0,0,0,0,0,0, 5,10,10,10,10,10,10,5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, 0,0,0,5,5,0,0,0],
+  q: [-20,-10,-10,-5,-5,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,5,5,5,5,0,-10, -5,0,5,5,5,5,0,-5, 0,0,5,5,5,5,0,-5, -10,5,5,5,5,5,0,-10, -10,0,5,0,0,0,0,-10, -20,-10,-10,-5,-5,-10,-10,-20],
+  k: [-30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -20,-30,-30,-40,-40,-30,-30,-20, -10,-20,-20,-20,-20,-20,-20,-10, 20,20,0,0,0,0,20,20, 20,30,10,0,0,10,30,20],
+};
+function staticEvalChess(chess) {
+  let score = 0;
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const sq = board[r][c];
+    if (!sq) continue;
+    const v = PIECE_VALUE[sq.type] + (PST[sq.type][sq.color === "w" ? r * 8 + c : (7 - r) * 8 + c] || 0);
+    score += sq.color === "w" ? v : -v;
+  }
+  return score;
+}
+function evalPosition(chess) {
+  if (chess.isCheckmate()) return chess.turn() === "w" ? -MATE_SCORE : MATE_SCORE;
+  if (chess.isStalemate() || chess.isDraw() || chess.isInsufficientMaterial() || chess.isThreefoldRepetition()) return 0;
+  return staticEvalChess(chess);
+}
+// Avaliação em centipawns, do ponto de vista das brancas (+ = melhor
+// para as brancas). Mate vale ±100000. O lado a jogar usa o melhor lance
+// imediato (mate em 1 ou captura que ganha material) — sem isto, uma
+// peça pendurada (ex.: Bxc6 bxc6) não aparecia na conta.
+export function evaluateFen(fen) {
+  let chess;
+  try { chess = new Chess(fen); } catch { return 0; }
+  if (chess.isCheckmate() || chess.isStalemate() || chess.isDraw() || chess.isInsufficientMaterial() || chess.isThreefoldRepetition()) return evalPosition(chess);
+  const side = chess.turn();
+  let best = staticEvalChess(chess);
+  for (const m of chess.moves({ verbose: true })) {
+    const c = new Chess(fen);
+    c.move(m);
+    if (c.isCheckmate()) return side === "w" ? MATE_SCORE : -MATE_SCORE;
+    if (!m.captured) continue;
+    const e = evalPosition(c);
+    if (side === "w" ? e > best : e < best) best = e;
+  }
+  return best;
+}
+// Classificação do lance pela perda de avaliação para quem jogou
+// (centipawns): o melhor lance não perde nada (ou melhora a posição).
+export function classifyLoss(lossCp) {
+  if (lossCp <= 10) return { key: "best", label: "Melhor lance" };
+  if (lossCp <= 40) return { key: "good", label: "Bom" };
+  if (lossCp <= 90) return { key: "inaccuracy", label: "Imprecisão" };
+  if (lossCp <= 200) return { key: "mistake", label: "Erro" };
+  return { key: "blunder", label: "Erro grave" };
+}
+// Precisão de 0 a 100 pela perda média de avaliação por lance: perder
+// em média 0 cp = 100%; 100 cp = 50%; 300 cp = 25%.
+export function accuracyFor(losses) {
+  if (!losses.length) return null;
+  const avg = losses.reduce((a, b) => a + b, 0) / losses.length;
+  return Math.max(0, Math.min(100, Math.round(100 / (1 + avg / 100))));
+}
+// Analisa a partida lance a lance, a partir do FEN inicial e dos SANs:
+// avaliação após cada lance (do ponto de vista das brancas), perda e
+// classificação para quem jogou, precisão e contagem por jogador.
+export function analyzeGame(initialFen, sans) {
+  const chess = new Chess(initialFen);
+  const initialEval = evaluateFen(chess.fen());
+  let prevEval = initialEval;
+  const moves = [];
+  const whiteLosses = [], blackLosses = [];
+  for (const san of sans) {
+    const mover = chess.turn();
+    let played;
+    try { played = chess.move(san); } catch { break; }
+    const fen = chess.fen();
+    const evalCp = evaluateFen(fen);
+    const loss = Math.max(0, mover === "w" ? prevEval - evalCp : evalCp - prevEval);
+    const c = classifyLoss(loss);
+    (mover === "w" ? whiteLosses : blackLosses).push(loss);
+    moves.push({ san: played.san, color: mover, evalCp, lossCp: loss, classification: c.key, label: c.label, fen });
+    prevEval = evalCp;
+  }
+  const counts = (losses) => { const r = { best: 0, good: 0, inaccuracy: 0, mistake: 0, blunder: 0 }; for (const l of losses) r[classifyLoss(l).key]++; return r; };
+  return { moves, initialFen, initialEval, whiteAccuracy: accuracyFor(whiteLosses), blackAccuracy: accuracyFor(blackLosses), whiteCounts: counts(whiteLosses), blackCounts: counts(blackLosses) };
+}
+
+// Uma partida importada nunca é mostrada como PGN bruto: o PGN é
+// transformado em lances (SAN) + FEN após cada lance, para o cliente
+// mostrar a partida no tabuleiro e rever lance a lance.
+export function parsePgnGame(pgn) {
+  try {
+    const tag = (name) => { const m = pgn.match(new RegExp(`\\[${name} "([^"]*)"\\]`)); return m ? m[1] : null; };
+    const chess = new Chess();
+    chess.loadPgn(pgn);
+    const history = chess.history({ verbose: true });
+    if (!history.length) return null;
+    const initialFen = tag("FEN") || new Chess().fen();
+    const replay = new Chess(initialFen);
+    const fens = [initialFen];
+    const moves = [];
+    for (const m of history) { replay.move({ from: m.from, to: m.to, promotion: m.promotion }); moves.push(m.san); fens.push(replay.fen()); }
+    return { white: tag("White") || "?", black: tag("Black") || "?", result: tag("Result") || "*", opening: tag("Opening"), moves, fens, initialFen };
+  } catch { return null; }
 }
 
 // ---------- API ----------
@@ -884,16 +1073,22 @@ const routes = {
     // Jogo contra o computador: o cliente pede os lances legais do jogo
     // bot (gameId é null nesse caso, e sem o botGameId o servidor devolvia
     // sempre moves: [] — por isso nenhum lance do jogador era feito).
+    // `captures` diz quais destinos são capturas (inclui en passant),
+    // para o cliente mostrar um anel nessas casas e um pontinho nas
+    // outras, como no Lichess/Chess.com.
+    const legalFor = (fen) => {
+      const chess = new Chess(fen);
+      const verbose = chess.moves({ square: q.from, verbose: true });
+      return { moves: verbose.map((m) => m.to), captures: verbose.filter((m) => m.captured || (m.flags || "").includes("e")).map((m) => m.to) };
+    };
     if (q.botGameId) {
       const bg = db.botGames.find((x) => x.id === Number(q.botGameId));
-      if (!bg || !/^[a-h][1-8]$/.test(q.from || "")) return { moves: [] };
-      const chess = new Chess(bg.fen);
-      return { moves: chess.moves({ square: q.from, verbose: true }).map((m) => m.to) };
+      if (!bg || !/^[a-h][1-8]$/.test(q.from || "")) return { moves: [], captures: [] };
+      return legalFor(bg.fen);
     }
     const game = db.games.find((g) => g.id === Number(q.id));
-    if (!game || !/^[a-h][1-8]$/.test(q.from || "")) return { moves: [] };
-    const chess = new Chess(game.fen);
-    return { moves: chess.moves({ square: q.from, verbose: true }).map((m) => m.to) };
+    if (!game || !/^[a-h][1-8]$/.test(q.from || "")) return { moves: [], captures: [] };
+    return legalFor(game.fen);
   },
   "POST /api/move": async ({ body, headers }) => {
     const me = requireAuth({ body, headers });
@@ -1000,14 +1195,20 @@ const routes = {
     return { game: toGameState(game, me) };
   },
   // --- Torneios ---
-  "GET /api/tournaments": () => ({
+  "GET /api/tournaments": () => {
+    // Acerto preguiçoso: o plano free do Render dorme o processo e o
+    // temporizador não dispara enquanto dorme — por isso, a cada leitura
+    // da aba, resolve-se o lote cuja hora passou e garante-se o da
+    // próxima hora cheia (nunca duplica, pela chave autoKey).
+    if (ensureHourlyTournaments()) save();
+    return {
     tournaments: db.tournaments.map((t) => ({
       ...t,
       playerNames: t.players.map((id) => playerById(id)?.name ?? "?"),
       championName: t.championId ? playerById(t.championId)?.name : null,
       standings: t.players.map((id) => ({ name: playerById(id)?.name ?? "?", points: t.standings[id] || 0 })).sort((a, b) => b.points - a.points),
     })).sort((a, b) => b.id - a.id),
-  }),
+  }; },
   "POST /api/tournaments": async ({ body, headers }) => {
     const me = requireAuth({ body, headers });
     const spots = Math.min(16, Math.max(4, Number(body.spots || 8)));
@@ -1036,7 +1237,23 @@ const routes = {
     if (t.creatorId !== me.id) err("Só o criador pode começar o torneio.");
     if (t.players.length < 4) err("São necessários ao menos 4 jogadores.");
     startTournamentRound(t);
+    save();
     return { tournament: t };
+  },
+  // --- Análise de partida (avaliação leve própria, sem motor externo) ---
+  "GET /api/analysis": ({ q }) => {
+    let game = null, botGame = null, kind = "online";
+    if (q.botGameId) { botGame = db.botGames.find((x) => x.id === Number(q.botGameId)); if (!botGame) err("Partida não encontrada.", 404); kind = "bot"; }
+    else { game = db.games.find((g) => g.id === Number(q.gameId)); if (!game) err("Partida não encontrada.", 404); }
+    const target = game || botGame;
+    const sans = parseMoves(target.moves);
+    const initialFen = game?.initialFen || new Chess().fen();
+    const a = analyzeGame(initialFen, sans);
+    const nameOf = (id) => playerById(id)?.name ?? "?";
+    const ratingOf = (id) => playerById(id)?.rating ?? 1200;
+    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
+    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
+    return { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: "Análise leve (material + posição, 1 lance + capturas), sem motor externo — uma estimativa, não uma análise de mestre." };
   },
   // --- Ao Vivo ---
   "GET /api/live": ({ q, headers }) => {
@@ -1052,10 +1269,10 @@ const routes = {
       const profile = await fetchJson(`https://lichess.org/api/user/${encodeURIComponent(username)}`);
       const games = await fetchJson(`https://lichess.org/api/games/user/${encodeURIComponent(username)}?max=60&pgnInJson=true&opening=true`, 12000).catch(() => []);
       const list = Array.isArray(games) ? games : [];
-      return { source: "api-oficial-lichess", username, ratings: profile.perfs, gamesAnalyzed: list.length, openings: analyzeOpenings(list, username), disclaimer: "O Xeque Global não é afiliado ao Lichess." };
+      return { source: "api-oficial-lichess", username, ratings: profile.perfs, gamesAnalyzed: list.length, games: list.slice(0, 10).map((g) => parsePgnGame(g.pgn || "")).filter(Boolean), openings: analyzeOpenings(list, username), disclaimer: "O Xeque Global não é afiliado ao Lichess." };
     } catch {
       // Sem internet no teste: devolve os últimos dados conhecidos do fundador.
-      if (username.toLowerCase() === "kaiquemg") return { source: "ultimo-dado-conhecido", username, ratings: { blitz: { rating: 1813 }, bullet: { rating: 1700 } }, gamesAnalyzed: 60, openings: [{ opening: "Defesa Benoni", games: 12, wins: 3, note: "Fraqueza: Benoni de pretas" }], disclaimer: "Sem conexão com a API do Lichess agora — dados do último teste conhecido. O Xeque Global não é afiliado ao Lichess." };
+      if (username.toLowerCase() === "kaiquemg") return { source: "ultimo-dado-conhecido", username, ratings: { blitz: { rating: 1813 }, bullet: { rating: 1700 } }, gamesAnalyzed: 60, games: [], openings: [{ opening: "Defesa Benoni", games: 12, wins: 3, note: "Fraqueza: Benoni de pretas" }], disclaimer: "Sem conexão com a API do Lichess agora — dados do último teste conhecido. O Xeque Global não é afiliado ao Lichess." };
       err("Não foi possível buscar os dados do Lichess agora. Verifique o nome e a conexão.");
     }
   },
@@ -1065,9 +1282,19 @@ const routes = {
     try {
       const profile = await fetchJson(`https://api.chess.com/pub/player/${encodeURIComponent(username)}`);
       const stats = await fetchJson(`https://api.chess.com/pub/player/${encodeURIComponent(username)}/stats`);
-      return { source: "api-oficial-chesscom", username, profile: { name: profile.name, joined: profile.joined, followers: profile.followers }, stats, openings: [], disclaimer: "O Xeque Global não é afiliado ao Chess.com." };
+      let games = [];
+      try {
+        const archives = await fetchJson(`https://api.chess.com/pub/player/${encodeURIComponent(username)}/games/archives`, 8000);
+        const last = Array.isArray(archives?.archives) ? archives.archives[archives.archives.length - 1] : null;
+        if (last) {
+          const month = await fetchJson(last, 12000);
+          const list = Array.isArray(month?.games) ? month.games : [];
+          games = list.slice(-10).map((g) => parsePgnGame(g.pgn || "")).filter(Boolean);
+        }
+      } catch { games = []; }
+      return { source: "api-oficial-chesscom", username, profile: { name: profile.name, joined: profile.joined, followers: profile.followers }, stats, gamesAnalyzed: games.length, games, openings: [], disclaimer: "O Xeque Global não é afiliado ao Chess.com." };
     } catch {
-      if (username.toLowerCase() === "shikamarunara100") return { source: "ultimo-dado-conhecido", username, stats: { chess_blitz: { last: { rating: 1555 } } }, gamesAnalyzed: 16, openings: [], disclaimer: "Sem conexão com a API do Chess.com agora — dados do último teste conhecido. O Xeque Global não é afiliado ao Chess.com." };
+      if (username.toLowerCase() === "shikamarunara100") return { source: "ultimo-dado-conhecido", username, stats: { chess_blitz: { last: { rating: 1555 } } }, gamesAnalyzed: 16, games: [], openings: [], disclaimer: "Sem conexão com a API do Chess.com agora — dados do último teste conhecido. O Xeque Global não é afiliado ao Chess.com." };
       err("Não foi possível buscar os dados do Chess.com agora. Verifique o nome e a conexão.");
     }
   },
@@ -1097,7 +1324,9 @@ const routes = {
     for (let i = 0; i < moveIndex; i++) chess.move(puzzle.solution[i]);
     const mv = chess.move(puzzle.solution[moveIndex]);
     const labels = { p: "Peão", n: "Cavalo", b: "Bispo", r: "Torre", q: "Dama", k: "Rei" };
-    return { from: mv.from, piece: mv.piece, pieceLabel: labels[mv.piece] || mv.piece };
+    // A dica diz origem E destino ("mova Torre de e1 para e5") — só a
+    // origem não serve, porque a peça já está na casa de origem.
+    return { from: mv.from, to: mv.to, piece: mv.piece, pieceLabel: labels[mv.piece] || mv.piece };
   },
   "POST /api/puzzle-move": async ({ body, headers }) => {
     const puzzle = puzzleById(body.puzzleId);
@@ -1196,5 +1425,11 @@ if (IS_MAIN) {
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);
   await initStore();
+  // Torneios de hora em hora: garante o lote da próxima hora cheia ao
+  // arrancar (sobrevive a reinício/redeploy) e agenda o acerto de cada
+  // hora cheia (começar os que têm 4+ inscritos, cancelar os outros,
+  // criar o lote da hora seguinte).
+  if (ensureHourlyTournaments()) save();
+  scheduleHourlyTournaments();
   server.listen(PORT, () => console.log(`Xeque Global (app) em http://localhost:${PORT}`));
 }

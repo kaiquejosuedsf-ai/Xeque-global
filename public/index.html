@@ -43,7 +43,11 @@
   .light .coord{color:#b58863}.dark .coord{color:#f0d9b5}
   .light{background:#f0d9b5}.dark{background:#b58863}
   .sq.sel{outline:3px solid #7fa650;outline-offset:-3px}
-  .sq.legal{box-shadow:inset 0 0 0 3px rgba(127,166,80,.9)}
+  /* Destinos possíveis da peça selecionada: pontinho no centro da casa
+     vazia, anel na casa com captura (como no Lichess/Chess.com) — a
+     casa em si não é colorida, só o ponto/anel por cima da peça. */
+  .sq.legal::after{content:'';position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:28%;height:28%;border-radius:50%;background:rgba(20,20,20,.28);pointer-events:none}
+  .sq.legal.capture::after{width:88%;height:88%;background:transparent;border:4px solid rgba(20,20,20,.28)}
   .w{color:#fff;text-shadow:0 2px 3px #000}.b{color:#111;text-shadow:0 1px 2px #888}
   .clocks{display:flex;gap:10px;font-size:17px;font-weight:700;flex-wrap:wrap}
   .clock{background:#161512;padding:8px 12px;border-radius:8px}
@@ -55,6 +59,10 @@
   .badge{display:inline-block;background:#8a6d1f;color:#fff;font-weight:700;font-size:12px;border-radius:6px;padding:2px 7px;margin-left:4px}
   .tabs{display:flex;gap:6px;margin:10px 0;flex-wrap:wrap}
   .tabs button.sec.on{background:#7fa650}
+  /* Análise de partida: cor de cada lance pela classificação. */
+  .cls-best{color:#26a65b}.cls-good{color:#7bc47f}.cls-inaccuracy{color:#e8c15a}.cls-mistake{color:#e67e22}.cls-blunder{color:#e74c3c}
+  .evalbar{height:10px;background:#161512;border-radius:5px;overflow:hidden;margin:8px 0}
+  .evalbar>div{height:100%;background:#f0d9b5}
   .diff-facil{color:#8fce6e}.diff-medio{color:#e8c15a}.diff-dificil{color:#ff8080}
   .pw{position:relative;display:inline-block}.pw button{position:absolute;right:2px;top:2px;background:transparent;font-size:16px;padding:6px}
   .eye{cursor:pointer}
@@ -72,7 +80,12 @@ let token=localStorage.getItem('xg-token')||'';
 // Jogar sem cadastro (visitante): fica na tela de visitante para jogar
 // contra o computador sem conta; a escolha fica guardada no aparelho.
 let guestMode=localStorage.getItem('xg-guest-mode')==='1';
-let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], fetchedAt=0;
+let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], legalCaptures=[], fetchedAt=0;
+// Lance otimista: enquanto o lance do jogador está a caminho do
+// servidor, a leitura da partida (3s ou WebSocket) não repõe o
+// tabuleiro para o estado anterior — sem isto, o lance apareceria e
+// sumia por um instante. Limpo quando o servidor responde.
+let pendingMove=null;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
 let botGameId=null;
 // Som dos lances (WebAudio, sem ficheiros externos): clique curto no
@@ -95,6 +108,11 @@ function playMoveSound(san){
   }catch(e){}
 }
 let learn=null, tournaments=[], liveData=null, authMode='login', authMsg='';
+let hourlyNextStart=null;
+// Rever uma partida (análise ou partida importada): tabuleiro + lista
+// de lances, lance a lance. ply 0 = posição inicial.
+let review=null;
+let lastMigrate=null;
 let challengeName='', challengeMsg='';
 // A escolha de ritmo/variante fica guardada no aparelho (localStorage):
 // nem a atualização do lobby a cada 3 segundos, nem recarregar a página,
@@ -110,6 +128,7 @@ const headers=()=>({'Content-Type':'application/json', ...(token?{Authorization:
 const api=async(p,o={})=>{const r=await fetch(p,{headers:headers(),...o});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Erro');return j;};
 const post=(p,b)=>api(p,{method:'POST',body:JSON.stringify({...b,guestId,token})});
 const fmt=ms=>{if(ms==null)return '—';ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+const fmtCountdown=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000),m=Math.floor(s/60);if(m>=60)return Math.floor(m/60)+'h '+(m%60)+'min';if(m>0)return m+'min '+String(s%60).padStart(2,'0')+'s';return s+'s';};
 const tcLabel=k=>k==='none'?'Sem relógio':(lobby?.timeControls||[]).find(t=>t.key===k)?.label||k;
 // Assinatura do estado da partida/lobby: só redesenhar quando algo mudou de
 // verdade (lance novo, fim de partida, oferta...). O relógio é atualizado
@@ -121,7 +140,7 @@ function validateSelection(){
   const b=fenBoard(game.fen),r=8-(+selected[1]),c='abcdefgh'.indexOf(selected[0]);
   const p=b[r]&&b[r][c];
   const mine=game.myColor==='w'?(p&&p===p.toUpperCase()):(p&&p===p.toLowerCase());
-  if(!mine){selected=null;legal=[];}
+  if(!mine){selected=null;legal=[];legalCaptures=[];}
 }
 // Atualiza só o relógio (texto e cores), sem tocar no tabuleiro nem na
 // seleção do jogador. Chamado a cada 500ms durante a partida.
@@ -146,19 +165,20 @@ async function refreshLobby(){try{lobby=await api('/api/lobby?guestId='+guestId)
   const sig=JSON.stringify([lobby.myStatus,lobby.myTimeControl,lobby.waitingCount,lobby.challenges,lobby.liveGames,lobby.myRecent,lobby.leaderboard]);
   if(sig!==lobbySig&&!interacting){lobbySig=sig;render();}
 }}catch(e){}}
-async function refreshGame(){if(!gameId)return;try{const r=await api('/api/game?id='+gameId+'&guestId='+guestId);if(!r.game){gameId=null;render();return;}
+async function refreshGame(){if(!gameId||pendingMove)return;try{const r=await api('/api/game?id='+gameId+'&guestId='+guestId);if(!r.game){gameId=null;render();return;}
   const sig=gameSig(r.game);fetchedAt=Date.now();
   if(game&&sig===lastGameSig){game=r.game;tickClocks();return;} // nada mudou: só o relógio
   game=r.game;lastGameSig=sig;validateSelection();render();}catch(e){}}
 let ws=null;
-function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=()=>refreshGame();}catch{}}
+function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=()=>refreshGame();ws.onclose=()=>{setTimeout(()=>{if(!ws||ws.readyState===3)connectWS();},3000);};}catch{}}
 function tabsHtml(){
   const t=[['jogar','🎯 Jogar'],['treino','🧩 Treino'],['torneios','🏆 Torneios'],['aovivo','📺 Ao Vivo'],['migrar','🔄 Migrar'],['doacoes','💚 Doações'],['perfil','👤 Perfil']];
   return `<div class="tabs">${t.map(([k,l])=>`<button class="${view===k?'':'sec'} ${view===k?'on':''}" data-view="${k}">${l}</button>`).join('')}</div>`;
 }
-function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();if(view==='doacoes')await loadDonations();render();});}
+function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{review=null;view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();if(view==='doacoes')await loadDonations();render();});}
 function render(){
   const app=$('#app');
+  if(review){renderReview(app);return;}
   if((gameId||botGameId)&&game){renderGame(app);return;}
   if(!profile){if(guestMode)renderGuest(app);else renderAuth(app);return;}
   let h=tabsHtml();
@@ -180,7 +200,7 @@ function render(){
   h+=`<div class="card"><h2>🤖 Jogar contra o computador</h2><p class="muted">Treino — não vale Elo do ranking. O computador responde logo após o seu lance.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc"><option value="none" selected>Sem relógio</option>${(lobby?.timeControls||[]).filter(t=>t.key!=='none').map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
   if(lobby){
     if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
-    if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.delta==null?'':(g.delta>0?'+'+g.delta:g.delta)+' Elo'}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
+    if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.delta==null?'':(g.delta>0?'+'+g.delta:g.delta)+' Elo'}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button> <button class="sec" data-analyze="${g.id}">Analisar</button></td></tr>`).join('')}</table></div>`;
     if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500.</p></div>`;
   }
   app.innerHTML=h; bindTabs(); bindEyes();
@@ -197,7 +217,8 @@ function render(){
   document.querySelectorAll('[data-ch-decline]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/respond',{challengeId:+b.dataset.chDecline,accept:false});challengeMsg='Desafio recusado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
   document.querySelectorAll('[data-ch-cancel]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/cancel',{challengeId:+b.dataset.chCancel});challengeMsg='Desafio cancelado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
-  const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  document.querySelectorAll('[data-analyze]').forEach(b=>b.onclick=async()=>{try{const a=await api('/api/analysis?gameId='+b.dataset.analyze);review=analysisToReview(a,'lobby');render();}catch(e){alert(e.message);}});
+  const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
 }
 function renderAuth(app){
   let h=`<div class="card"><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
@@ -230,7 +251,7 @@ function renderGuest(app){
   let h=`<div class="card"><h2>🎮 Jogar sem cadastro</h2><p class="muted">Jogue contra o computador sem criar conta — treino, sem Elo e sem ranking. Se gostar, crie sua conta grátis para jogar online.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc">${tcs.map(t=>`<option value="${t.key}"${t.key==='none'?' selected':''}>${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
   h+=`<div class="card"><h2>🙂 Gostou do Xeque Global?</h2><p class="muted">Crie sua conta grátis para jogar online contra jogadores do mundo todo, entrar no ranking Elo e participar de torneios.</p><div class="row"><button id="guestSignup">Criar conta grátis</button><button class="sec" id="guestLogin">Já tenho conta — Entrar</button></div></div>`;
   app.innerHTML=h;
-  $('#botBtn').onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  $('#botBtn').onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#guestSignup').onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='register';authMsg='';render();};
   $('#guestLogin').onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='login';authMsg='';render();};
 }
@@ -247,7 +268,7 @@ function renderTraining(app,h){
     h+=`</div><p>${puzzleMsg||'Clique numa peça e depois na casa de destino.'}</p><div class="row"><button id="hintBtn">💡 Dica</button><button class="sec" id="restartPuzzle">Recomeçar</button><button class="sec" id="backTraining">← Treino</button></div></div>`;
     app.innerHTML=h; bindTabs(); document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;puzzle=null;render();});
     document.querySelectorAll('[data-psq]').forEach(el=>el.onclick=()=>onPuzzleSquare(el.dataset.psq));
-    $('#hintBtn').onclick=async()=>{try{const r=await api(`/api/puzzle-hint?puzzleId=${puzzle.id}&moveIndex=${puzzleMoveIndex}`);puzzleMsg=`Dica: mova ${r.pieceLabel} da casa ${r.from}.`;render();}catch{puzzleMsg='Não foi possível mostrar a dica.';render();}};
+    $('#hintBtn').onclick=async()=>{try{const r=await api(`/api/puzzle-hint?puzzleId=${puzzle.id}&moveIndex=${puzzleMoveIndex}`);puzzleMsg=`Dica: mova ${r.pieceLabel} de ${r.from} para ${r.to}.`;render();}catch{puzzleMsg='Não foi possível mostrar a dica.';render();}};
     $('#restartPuzzle').onclick=()=>{puzzleFen=puzzle.fen;puzzleMoveIndex=0;puzzleSelected=null;puzzleMsg='';render();};
     $('#backTraining').onclick=()=>{puzzle=null;loadTraining().then(render);};
     return;
@@ -283,9 +304,22 @@ async function onPuzzleSquare(sq){
   }
   puzzleSelected=sq;render();
 }
+function tournamentCard(t){
+  return `<div class="card"><b>${esc(t.name)}</b> <span class="muted">${t.format} · ${t.variant} · ${tcLabel(t.timeControl)} · ${t.players.length}/${t.spots} · ${t.status}</span>${t.auto&&t.startsAt?` <span class="muted">· começa às ${new Date(t.startsAt).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})}</span>`:''}${t.championName?`<p>🏆 Campeão: <b>${esc(t.championName)}</b></p>`:''}<p class="muted">Classificação: ${t.standings.map(s=>`${esc(s.name)} ${s.points}`).join(' · ')||'—'}</p><div class="row"><button class="sec" data-join="${t.id}">Participar</button>${t.auto?'':`<button class="sec" data-start="${t.id}">Começar (criador)</button>`}</div>${(t.pairings||[]).map(p=>`<p class="muted">Rodada ${t.currentRound}: ${esc(p.whiteName||'')} x ${esc(p.blackName||'')} ${p.gameId?`<button class="sec" data-watch="${p.gameId}">Ver</button>`:''}</p>`).join('')}</div>`;
+}
 function renderTournaments(app,h){
   h+=`<div class="card"><h2>Criar torneio</h2><input id="tname" placeholder="Nome do torneio" maxlength="60"><select id="tfmt"><option value="suico"${selTFmt==='suico'?' selected':''}>Suíço</option><option value="mata-mata"${selTFmt==='mata-mata'?' selected':''}>Mata-mata</option><option value="round-robin"${selTFmt==='round-robin'?' selected':''}>Todos contra todos</option></select><select id="tvar"><option value="padrao"${selTVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selTVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selTVar==='australiana'?' selected':''}>Australiana</option></select><select id="ttc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select><select id="tspots"><option>4</option><option selected>8</option><option>16</option></select><button id="createT">Criar</button><span id="tmsg"></span></div>`;
-  h+=tournaments.map(t=>`<div class="card"><b>${esc(t.name)}</b> <span class="muted">${t.format} · ${t.variant} · ${tcLabel(t.timeControl)} · ${t.players.length}/${t.spots} · ${t.status}</span>${t.championName?`<p>🏆 Campeão: <b>${esc(t.championName)}</b></p>`:''}<p class="muted">Classificação: ${t.standings.map(s=>`${esc(s.name)} ${s.points}`).join(' · ')||'—'}</p><div class="row"><button class="sec" data-join="${t.id}">Participar</button><button class="sec" data-start="${t.id}">Começar (criador)</button></div>${(t.pairings||[]).map(p=>`<p class="muted">Rodada ${t.currentRound}: ${esc(p.whiteName||'')} x ${esc(p.blackName||'')} ${p.gameId?`<button class="sec" data-watch="${p.gameId}">Ver</button>`:''}</p>`).join('')}</div>`).join('')||'<div class="card"><p class="muted">Nenhum torneio ainda. Crie o primeiro!</p></div>';
+  // Torneios automáticos de hora em hora: 7 torneios a cada hora cheia
+  // (Bullet 1+0, Blitz 3+0, Blitz 3+2, Blitz 5+0, Rápidas 10+5, Chess960
+  // Blitz 3+2 e Australiana Blitz 5+0), Suíço, 8 vagas. A contagem
+  // decrescente é atualizada por texto a cada segundo (ver o intervalo
+  // no fim do script); os torneios criados por jogadores ficam abaixo.
+  const hourly=tournaments.filter(t=>t.auto);
+  const manual=tournaments.filter(t=>!t.auto);
+  const upcoming=hourly.filter(t=>t.status==='inscricoes').sort((a,b)=>a.startsAt-b.startsAt);
+  hourlyNextStart=upcoming.length?upcoming[0].startsAt:null;
+  h+=`<div class="card"><h2>⏰ Torneios de hora em hora</h2><p class="muted">Todo dia, a cada hora cheia: 7 torneios automáticos — Bullet 1+0, Blitz 3+0, Blitz 3+2, Blitz 5+0, Rápidas 10+5, Chess960 Blitz 3+2 e Australiana Blitz 5+0. Suíço, 8 vagas. Inscreva-se e o torneio começa na hora cheia com quem se inscreveu (mínimo 4 jogadores; com menos, é cancelado). Se encher antes, começa quando enche.</p><p id="hourlyCountdown">${hourlyNextStart?('Próximo início em '+fmtCountdown(hourlyNextStart-Date.now())):'Sem torneio de hora em hora aberto agora.'}</p>${hourly.map(tournamentCard).join('')||'<p class="muted">Nenhum torneio de hora em hora ainda.</p>'}</div>`;
+  h+=manual.map(tournamentCard).join('')||'<div class="card"><p class="muted">Nenhum torneio criado por jogadores ainda. Crie o primeiro!</p></div>';
   app.innerHTML=h; bindTabs();
   const tf=$('#tfmt'); if(tf) tf.onchange=(e)=>{selTFmt=e.target.value;saveSel('tfmt',selTFmt);};
   const tv=$('#tvar'); if(tv) tv.onchange=(e)=>{selTVar=e.target.value;saveSel('tvar',selTVar);};
@@ -315,11 +349,32 @@ function renderDonations(app,h){
   document.querySelectorAll('[data-amt]').forEach(b=>b.onclick=()=>{const m=$('#copyMsg');if(m)m.innerHTML=`Valor sugerido: <b>R$ ${b.dataset.amt}</b> — copie a chave Pix abaixo e doe no app do banco.`;});
   const cp=$('#copyPix'); if(cp) cp.onclick=async()=>{try{await navigator.clipboard.writeText(donations.pixKey);$('#copyMsg').innerHTML='<span class="ok">Chave Pix copiada!</span>';}catch{$('#copyMsg').innerHTML='<span class="err">Não foi possível copiar. Selecione a chave e copie manualmente.</span>';}};
 }
+function migrateResultsHtml(pl,r){
+  let h='';
+  if(r.ratings)h+=`<p class="muted">Ratings: ${Object.entries(r.ratings).map(([k,v])=>`${k} ${v.rating??v.last?.rating??'—'}`).join(' · ')}</p>`;
+  if(r.stats)h+=`<p class="muted">Chess.com — Blitz ${r.stats.chess_blitz?.last?.rating??'—'} · Bullet ${r.stats.chess_bullet?.last?.rating??'—'} · Rápidas ${r.stats.chess_rapid?.last?.rating??'—'}</p>`;
+  if(r.openings?.length)h+=`<p class="muted">Aberturas: ${r.openings.map(o=>`${esc(o.opening||o.name||'')} (${o.games||0} partidas)`).join(' · ')}</p>`;
+  const games=r.games||[];
+  if(games.length)h+=`<h3>Partidas recentes</h3>${games.map((g,i)=>`<div class="row"><span><b>${esc(g.white)}</b> x <b>${esc(g.black)}</b> · ${g.result}${g.opening?` · ${esc(g.opening)}`:''} · ${g.moves.length} lances</span><button class="sec" data-review-game="${i}">▶ Rever partida</button></div>`).join('')}`;
+  else h+=`<p class="muted">Nenhuma partida recente encontrada para rever.</p>`;
+  h+=`<p class="muted">${esc(r.disclaimer||'')}</p>`;
+  return h;
+}
+function bindMigrateResults(out,pl,r){
+  out.innerHTML=migrateResultsHtml(pl,r);
+  out._games=r.games||[];
+  out.querySelectorAll('[data-review-game]').forEach(b=>b.onclick=()=>{
+    const g=out._games[+b.dataset.reviewGame];
+    review={title:`▶ ${g.white} x ${g.black}`,subtitle:`${g.result}${g.opening?` · ${g.opening}`:''} · ${g.moves.length} lances`,fens:g.fens,moves:g.moves,evals:null,classes:null,labels:null,losses:null,whiteAcc:null,blackAcc:null,ply:g.moves.length,note:`Partida importada do ${pl==='lichess'?'Lichess':'Chess.com'} — só dados públicos da sua conta.`,ret:'migrar'};
+    render();
+  });
+}
 function renderMigrate(app,h){
   h+=`<div class="card"><h2>🔄 Migrar conta</h2><p class="muted">Vincule sua conta do Lichess ou do Chess.com só com o nome de usuário — sem senha de lá. O Xeque Global <b>não é afiliado</b> ao Lichess nem ao Chess.com, e a migração não transfere a conta nem o rating oficial: ela importa dados públicos (rating, partidas, aberturas) e cria problemas de treino nas suas fraquezas.</p>
   <div class="row"><select id="mpl"><option value="lichess">Lichess</option><option value="chesscom">Chess.com</option></select><input id="muser" placeholder="Nome de usuário"><button id="mfetch">Buscar dados</button><button class="sec" id="mlink">Vincular à minha conta</button></div><div id="mout"></div></div>`;
   app.innerHTML=h; bindTabs();
-  $('#mfetch').onclick=async()=>{const out=$('#mout');out.innerHTML='<p class="muted">Buscando…</p>';try{const pl=$('#mpl').value;const r=await api(`/api/migrate/${pl}?username=${encodeURIComponent($('#muser').value)}`);out.innerHTML=`<pre>${esc(JSON.stringify(r,null,2))}</pre>`;}catch(e){out.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  if(lastMigrate){const out=$('#mout');if(out)bindMigrateResults(out,lastMigrate.pl,lastMigrate.r);}
+  $('#mfetch').onclick=async()=>{const out=$('#mout');out.innerHTML='<p class="muted">Buscando…</p>';try{const pl=$('#mpl').value;const r=await api(`/api/migrate/${pl}?username=${encodeURIComponent($('#muser').value)}`);lastMigrate={pl,r};bindMigrateResults(out,pl,r);}catch(e){out.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#mlink').onclick=async()=>{try{const r=await post('/api/migrate/link',{platform:$('#mpl').value,username:$('#muser').value});$('#mout').innerHTML=`<span class="ok">Conta vinculada! ${r.personalPuzzles} problemas personalizados criados no Treino.</span>`;}catch(e){$('#mout').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
 }
 function renderProfile(app,h){
@@ -334,6 +389,47 @@ function renderProfile(app,h){
   $('#chgPw').onclick=async()=>{try{const r=await post('/api/change-password',{currentPassword:$('#curpw').value,newPassword:$('#newpw').value});token=r.token;localStorage.setItem('xg-token',token);$('#pwmsg').innerHTML='<span class="ok">Senha trocada!</span>';}catch(e){$('#pwmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#genCode').onclick=async()=>{try{const r=await post('/api/recovery-code',{});$('#codemsg').innerHTML=`<b>Código: ${r.code}</b> — ${esc(r.warning)}`;}catch(e){$('#codemsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   $('#logoutBtn').onclick=async()=>{await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';guestMode=false;localStorage.removeItem('xg-guest-mode');render();};
+}
+// Rever uma partida lance a lance: tabuleiro, lista de lances e, quando
+// é uma análise, barra de avaliação, classificação de cada lance
+// (● verde = melhor lance, amarelo = imprecisão, laranja = erro,
+// vermelho = erro grave) e precisão de cada jogador.
+function renderReview(app){
+  const r=review;
+  const fen=r.fens[r.ply];
+  const b=fenBoard(fen);
+  const ev=r.evals?r.evals[r.ply]:null;
+  const evTxt=ev==null?'':(Math.abs(ev)>=90000?(ev>0?'#':'-#'):(ev>=0?'+'+(ev/100).toFixed(1):(ev/100).toFixed(1)));
+  const evPct=ev==null?50:Math.max(2,Math.min(98,50+ev/20));
+  let h=tabsHtml();
+  h+=`<div class="card"><h2>${esc(r.title)}</h2><p class="muted">${esc(r.subtitle||'')}</p>`;
+  if(r.whiteAcc!=null)h+=`<p><b>${esc(r.white)}: ${r.whiteAcc}%</b> · <b>${esc(r.black)}: ${r.blackAcc}%</b> <span class="muted">de precisão</span></p>`;
+  if(ev!=null)h+=`<div class="evalbar"><div style="width:${evPct}%"></div></div><p class="muted">Avaliação: ${evTxt} (do ponto de vista das brancas)</p>`;
+  h+=`<div class="board">`;
+  for(let rr=0;rr<8;rr++)for(let col=0;col<8;col++){
+    const p=b[rr][col];
+    h+=`<div class="sq ${(rr+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''}">${p?PIECES[p]:''}</div>`;
+  }
+  h+=`</div><p class="moves">${r.moves.map((m,i)=>`<button class="sec" data-ply="${i+1}" style="${r.ply===i+1?'outline:2px solid #7fa650':''}">${i%2===0?(Math.floor(i/2)+1)+'. ':''}${m}${r.classes?` <span class="${'cls-'+r.classes[i]}">●</span>`:''}</button>`).join(' ')||'Sem lances.'}</p>`;
+  if(r.classes&&r.ply>0)h+=`<p>${r.moves[r.ply-1]} — <b class="${'cls-'+r.classes[r.ply-1]}">${esc(r.labels[r.ply-1])}</b>${r.losses&&r.losses[r.ply-1]!=null?` · perda de ${r.losses[r.ply-1]} cp`:''}</p>`;
+  h+=`<div class="row"><button class="sec" id="rvFirst">⏮</button><button class="sec" id="rvPrev">◀</button><button class="sec" id="rvNext">▶</button><button class="sec" id="rvLast">⏭</button><button class="sec" id="rvBack">Voltar</button></div>`;
+  if(r.note)h+=`<p class="muted">${esc(r.note)}</p>`;
+  h+=`</div>`;
+  app.innerHTML=h; bindTabs();
+  document.querySelectorAll('[data-ply]').forEach(el=>el.onclick=()=>{review.ply=+el.dataset.ply;render();});
+  $('#rvFirst').onclick=()=>{review.ply=0;render();};
+  $('#rvPrev').onclick=()=>{review.ply=Math.max(0,review.ply-1);render();};
+  $('#rvNext').onclick=()=>{review.ply=Math.min(review.fens.length-1,review.ply+1);render();};
+  $('#rvLast').onclick=()=>{review.ply=review.fens.length-1;render();};
+  $('#rvBack').onclick=()=>{const ret=review.ret;review=null;if(ret==='migrar')view='migrar';render();};
+}
+function analysisToReview(a,ret){
+  return {title:'🔍 Análise da partida',subtitle:`${a.white.name} (${a.white.rating}) x ${a.black.name} (${a.black.rating})${a.result?` · ${a.result}`:''}`,white:a.white.name,black:a.black.name,whiteAcc:a.whiteAccuracy,blackAcc:a.blackAccuracy,fens:[a.initialFen,...a.moves.map(m=>m.fen)],moves:a.moves.map(m=>m.san),evals:[a.initialEval,...a.moves.map(m=>m.evalCp)],classes:a.moves.map(m=>m.classification),labels:a.moves.map(m=>m.label),losses:[null,...a.moves.map(m=>m.lossCp)],ply:a.moves.length,note:a.note,ret};
+}
+async function openAnalysis(){
+  const q=game.kind==='bot'?`botGameId=${botGameId}`:`gameId=${gameId}`;
+  try{const a=await api('/api/analysis?'+q);review=analysisToReview(a,'game');render();}
+  catch(e){alert(e.message);}
 }
 function renderGame(app){
   validateSelection();
@@ -383,7 +479,7 @@ function renderGame(app){
     // número da fileira na coluna da esquerda (do ponto de vista de quem vê).
     const coordF=r===7?`<span class="coord coord-f">${sq[0]}</span>`:'';
     const coordR=col===0?`<span class="coord coord-r">${sq[1]}</span>`:'';
-    h+=`<div class="sq ${(r+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''} ${selected===sq?'sel':''} ${legal.includes(sq)?'legal':''}" data-sq="${sq}">${coordR}${coordF}${p?PIECES[p]:''}</div>`;
+    h+=`<div class="sq ${(r+col)%2===0?'light':'dark'} ${p?(p===p.toUpperCase()?'w':'b'):''} ${selected===sq?'sel':''} ${legal.includes(sq)?'legal':''} ${legalCaptures.includes(sq)?'capture':''}" data-sq="${sq}">${coordR}${coordF}${p?PIECES[p]:''}</div>`;
   }
   h+=`</div><p class="moves">${game.moves.map((m,i)=>(i%2===0?(Math.floor(i/2)+1)+'. ':'')+m).join(' ')||'Sem lances ainda.'}</p>`;
   if(game.variant==='australiana')h+=`<p class="muted">Bolso — Brancas: ${game.pockets.white.join(', ')||'vazio'} · Pretas: ${game.pockets.black.join(', ')||'vazio'} — para largar uma peça, toque nela no bolso e depois numa casa vazia.</p><div class="row">${(me==='w'?game.pockets.white:me==='b'?game.pockets.black:[]).map(p=>`<button data-drop="${p}">${PIECES[me==='w'?p.toUpperCase():p.toLowerCase()]}</button>`).join('')}</div>`;
@@ -397,6 +493,7 @@ function renderGame(app){
     if(isBot)h+=`<button id="newBotBtn">Novo jogo contra o computador</button>`;
     else h+=`<button id="rematchBtn">Pedir revanche</button>`;
     if(game.rematchGameId)h+=`<button id="goRematch">Ir para a revanche</button>`;
+    h+=`<button id="analyzeBtn">🔍 Analisar partida</button>`;
   }
   if(game.status==='finished'&&isBot&&!profile)h+=`<button id="guestSignup2">Criar conta grátis</button>`;
   h+=`<button class="sec" id="soundBtn">${soundOn?'🔊 Som: ligado':'🔇 Som: desligado'}</button><button class="sec" id="backBtn">Voltar ao lobby</button></div><span id="msg"></span></div>`;
@@ -407,36 +504,73 @@ function renderGame(app){
   document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});
   const db=$('#drawBtn');if(db)db.onclick=async()=>{await post('/api/draw-offer',{gameId});refreshGame();};
   const rb=$('#resignBtn');if(rb)rb.onclick=async()=>{if(confirm('Desistir da partida?')){if(isBot){const r=await post('/api/bot/resign',{botGameId});game=r.botGame;render();}else{await post('/api/resign',{gameId});refreshGame();}}};
-  const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;lastGameSig='';selected=null;render();refreshLobby();};
+  const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;render();refreshLobby();};
   const ad=$('#accDraw');if(ad)ad.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:true});refreshGame();};
   const dd=$('#decDraw');if(dd)dd.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:false});refreshGame();};
   const rm=$('#rematchBtn');if(rm)rm.onclick=async()=>{const r=await post('/api/rematch',{gameId});game=r.game;if(game.rematchGameId)openGame(game.rematchGameId);else refreshGame();};
+  const ab=$('#analyzeBtn');if(ab)ab.onclick=async()=>{await openAnalysis();};
   const gr=$('#goRematch');if(gr)gr.onclick=()=>openGame(game.rematchGameId);
-  $('#backBtn').onclick=()=>{gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;render();refreshLobby();};
+  $('#backBtn').onclick=()=>{gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;render();refreshLobby();};
+}
+// Lance otimista: aplica o lance no tabuleiro local na hora, sem
+// esperar a volta do servidor — a peça aparece no destino no instante
+// do toque. O servidor continua a validar tudo; se recusar, a próxima
+// leitura repõe o estado certo. Só a casa (FEN), a vez e o relógio são
+// locais: SAN, Elo e fim de partida vêm do servidor. Cobre lance
+// normal, captura, en passant, roque e promoção.
+function applyMoveLocal(from,to,promotion){
+  if(!game)return false;
+  const parts=game.fen.split(' ');
+  const rows=parts[0].split('/');
+  const b=[];
+  for(const row of rows){const r=[];for(const c of row){if(/\d/.test(c))for(let i=0;i<+c;i++)r.push('');else r.push(c);}b.push(r);}
+  const at=s=>({f:'abcdefgh'.indexOf(s[0]),r:8-(+s[1])});
+  const a=at(from),d=at(to);
+  const piece=b[a.r][a.f];
+  if(!piece)return false;
+  if((piece==='P'||piece==='p')&&a.f!==d.f&&!b[d.r][d.f])b[a.r][d.f]=''; // en passant
+  if((piece==='K'||piece==='k')&&Math.abs(d.f-a.f)===2){const rf=d.f>a.f?7:0,rt=d.f>a.f?5:3;b[a.r][rt]=b[a.r][rf];b[a.r][rf]='';} // roque
+  let moved=piece;
+  if(promotion&&((piece==='P'&&d.r===0)||(piece==='p'&&d.r===7)))moved=piece==='P'?promotion.toUpperCase():promotion.toLowerCase();
+  b[d.r][d.f]=moved;b[a.r][a.f]='';
+  const fenRows=b.map(row=>{let out='',run=0;for(const c of row){if(!c)run++;else{if(run){out+=run;run=0;}out+=c;}}if(run)out+=run;return out;}).join('/');
+  const turn=parts[1]==='w'?'b':'w';
+  game.fen=[fenRows,turn,parts[2]||'-',parts[3]||'-',parts[4]||'0',parts[5]?(String(+parts[5]+(turn==='w'?1:0))):'1'].join(' ');
+  game.turn=turn;
+  game.moves=[...game.moves,from+'-'+to];
+  if(game.timeControl!=='none'){
+    const el=Date.now()-fetchedAt;
+    if(parts[1]==='w')game.whiteMs=Math.max(0,(game.whiteMs??0)-el)+(game.incrementMs||0);
+    else game.blackMs=Math.max(0,(game.blackMs??0)-el)+(game.incrementMs||0);
+    fetchedAt=Date.now();
+  }
+  return true;
 }
 async function onSquare(sq){
   if(!game||game.status!=='active'||!game.myColor||game.turn!==game.myColor)return;
   if(selected&&selected.startsWith('drop:')){
     const piece=selected.slice(5);selected=null;
-    try{const r=await post('/api/move',{gameId,drop:piece,to:sq});game=r.game;fetchedAt=Date.now();render();}catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}
+    try{const r=await post('/api/move',{gameId,drop:piece,to:sq});game=r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}
     return;
   }
   if(selected&&legal.includes(sq)){
-    const from=selected,to=sq;selected=null;legal=[];
+    const from=selected,to=sq;selected=null;legal=[];legalCaptures=[];
     let promotion;const piece=fenBoard(game.fen)[8-(+from[1])]['abcdefgh'.indexOf(from[0])];
     if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
-    try{const r=game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});game=game.kind==='bot'?r.botGame:r.game;fetchedAt=Date.now();render();}
-    catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}
+    // Mostra o lance na hora (otimista) e só depois confirma no servidor.
+    if(applyMoveLocal(from,to,promotion)){pendingMove=from+to;render();}
+    try{const r=game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});pendingMove=null;game=game.kind==='bot'?r.botGame:r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}
+    catch(e){pendingMove=null;const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';refreshGame();}
     return;
   }
   selected=sq;
   // Jogo contra o computador: os lances legais vêm do jogo bot
   // (botGameId). Antes o cliente pedia /api/legal?id=null, o servidor
   // devolvia moves: [] e nenhum lance do jogador era feito.
-  try{const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${sq}`:`/api/legal?id=${gameId}&from=${sq}`);legal=r.moves;}catch{legal=[];}
+  try{const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${sq}`:`/api/legal?id=${gameId}&from=${sq}`);legal=r.moves;legalCaptures=r.captures||[];}catch{legal=[];legalCaptures=[];}
   render();
 }
-function openGame(id){gameId=id;game=null;lastGameSig='';selected=null;legal=[];if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}
+function openGame(id){gameId=id;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'watch',gameId:id}));refreshGame();}
 let deferredPrompt=null;
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;const b=$('#installBtn');if(b)b.style.display='inline-block';});
 document.addEventListener('click',e=>{if(e.target&&e.target.id==='installBtn'&&deferredPrompt){deferredPrompt.prompt();}});
@@ -446,6 +580,11 @@ if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.se
   // A cada 500ms só o relógio é atualizado (texto). O tabuleiro não é
   // recriado: ele só redesenha quando chega um lance novo.
   setInterval(()=>{if((gameId||botGameId)&&game)tickClocks();},500);
+  // Contagem decrescente dos torneios de hora em hora: só o texto muda,
+  // a cada 1s — sem recriar a aba nem perder o que o jogador está a
+  // digitar. Quando chega a hora, recarrega a lista de torneios (o
+  // servidor já começou o lote e criou o próximo).
+  setInterval(()=>{const el=document.getElementById('hourlyCountdown');if(!el)return;if(!hourlyNextStart){el.textContent='Sem torneio de hora em hora aberto agora.';return;}el.textContent='Próximo início em '+fmtCountdown(hourlyNextStart-Date.now());if(view==='torneios'&&Date.now()>=hourlyNextStart){hourlyNextStart=null;loadTournaments().then(render);}},1000);
 })();
 </script>
 </body>

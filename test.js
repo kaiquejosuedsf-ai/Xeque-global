@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame } from "./server.js";
 import fs from "node:fs";
 const BASE = process.env.BASE || "http://localhost:3000";
 // O que está gravado no disco (data.json, quando não há DATABASE_URL) —
@@ -78,6 +78,22 @@ try {
   check("Elo: 1200 novo (K=40) vence 2500 = +40 para o fraco", eloDelta(1200, 2500, 40) === 40, `+${eloDelta(1200, 2500, 40)}`);
   check("Elo: 2500 (K=10) perdendo para 1200 perde no máximo 10", eloLoss(2500, 1200, 10) === -10);
   check("Elo: 1800 (K=20) vence 1600 = +5; 1600 (K=20) vence 1800 = +15", eloDelta(1800, 1600, 20) === 5 && eloDelta(1600, 1800, 20) === 15, `+${eloDelta(1800, 1600, 20)} / +${eloDelta(1600, 1800, 20)}`);
+
+  // Análise de partida (avaliação leve própria: material + posição, 1
+  // lance + capturas, sem motor externo).
+  const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  check("análise: posição inicial vale 0 e 1.e4 é bom para as brancas", evaluateFen(START_FEN) === 0 && evaluateFen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1") > 0);
+  check("análise: xeque-mate no tabuleiro vale ±100000", evaluateFen("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3") === -100000);
+  check("análise: classificação por perda (melhor/bom/imprecisão/erro/erro grave)", classifyLoss(0).key === "best" && classifyLoss(20).key === "good" && classifyLoss(60).key === "inaccuracy" && classifyLoss(150).key === "mistake" && classifyLoss(300).key === "blunder");
+  check("análise: precisão 100% sem perda, 50% com perda média de 100 cp, nula sem lances", accuracyFor([0, 0, 0]) === 100 && accuracyFor([100, 100]) === 50 && accuracyFor([]) === null);
+  const scholar = analyzeGame(START_FEN, ["e4", "e5", "Qh5", "Nc6", "Bc4", "Nf6", "Qxf7#"]);
+  check("análise: mate do pastor — Nf6 é erro grave (deixa mate em 1) e Qxf7# é o melhor lance", scholar.moves.length === 7 && scholar.moves[5].classification === "blunder" && scholar.moves[6].classification === "best" && scholar.moves[6].evalCp >= 90000, `Nf6=${scholar.moves[5].classification} Qxf7#=${scholar.moves[6].classification}`);
+  check("análise: mate do pastor — brancas com precisão alta, pretas com precisão baixa", scholar.whiteAccuracy >= 90 && scholar.blackAccuracy < 50, `brancas=${scholar.whiteAccuracy}% pretas=${scholar.blackAccuracy}%`);
+  const fools = analyzeGame(START_FEN, ["f3", "e5", "g4", "Qh4#"]);
+  check("análise: mate do louco — g4 é erro grave e Qh4# é o melhor lance", fools.moves[2].classification === "blunder" && fools.moves[3].classification === "best");
+  check("análise: cada lance traz avaliação e FEN para rever a partida", scholar.moves.every((m) => typeof m.evalCp === "number" && typeof m.fen === "string" && m.fen.includes(" ")) && scholar.initialFen === START_FEN && typeof scholar.initialEval === "number");
+  const pgnGame = parsePgnGame('[White "Ana"]\n[Black "Beto"]\n[Result "1-0"]\n[Opening "Mate do pastor"]\n\n1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0');
+  check("migração: PGN vira lances + FENs (sem mostrar o PGN bruto)", !!pgnGame && pgnGame.moves.length === 7 && pgnGame.fens.length === 8 && pgnGame.white === "Ana" && pgnGame.black === "Beto" && pgnGame.result === "1-0" && !("pgn" in pgnGame), `lances=${pgnGame?.moves.length}`);
   const ddForte = eloDrawDelta(2500, 1200, 10, 40), ddFraco = eloDrawDelta(1200, 2500, 40, 10);
   check("Elo: empate 2500 (K=10) x 1200 (K=40) — o forte perde 5 e o fraco ganha 20", ddForte.da === -5 && ddForte.db === 20 && ddFraco.da === 20 && ddFraco.db === -5, `forte ${ddForte.da} / fraco ${ddForte.db}`);
   check("Elo: empate entre iguais não muda nada", eloDrawDelta(1500, 1500, 40, 40).da === 0 && eloDrawDelta(1500, 1500, 40, 40).db === 0);
@@ -269,6 +285,14 @@ try {
   check("aprender a jogar: 6 peças + 7 aberturas", learn.pieces.length === 6 && learn.openings.length === 7);
   const hint = await api(`/api/puzzle-hint?puzzleId=mate-pastor&moveIndex=0`);
   check("dica de problema", hint.pieceLabel === "Dama" || !!hint.from);
+  // A dica tem de dizer origem E destino: só a origem não serve, a peça
+  // já está lá (o "Espeto de torre" dizia só "mova Torre da casa e1").
+  // A dama já está em h5 no FEN do problema (a posição é após 3...Nc6).
+  check("dica: mate do pastor diz 'Dama de h5 para f7'", hint.from === "h5" && hint.to === "f7" && hint.pieceLabel === "Dama", `de ${hint.from} para ${hint.to}`);
+  const hintEspeto = await api(`/api/puzzle-hint?puzzleId=espeto-torre&moveIndex=0`);
+  check("dica: espeto de torre diz 'Torre de e1 para e5' (Te5+, ganha a dama)", hintEspeto.from === "e1" && hintEspeto.to === "e5" && hintEspeto.pieceLabel === "Torre", `de ${hintEspeto.from} para ${hintEspeto.to}`);
+  const hintGarfo = await api(`/api/puzzle-hint?puzzleId=garfo-cavalo&moveIndex=0`);
+  check("dica: garfo de cavalo diz 'Cavalo de e6 para c7'", hintGarfo.from === "e6" && hintGarfo.to === "c7" && hintGarfo.pieceLabel === "Cavalo", `de ${hintGarfo.from} para ${hintGarfo.to}`);
 
   const tour = await post("/api/tournaments", { name: "Teste Mensal", format: "suico", variant: "padrao", timeControl: "3+2", spots: 4 }, t1);
   check("torneio criado (Suíço, 4 vagas)", !!tour.tournament?.id);
@@ -320,6 +344,53 @@ try {
   const tourEnd = (await api("/api/tournaments")).tournaments.find((x) => x.id === tour.tournament.id);
   check("torneio termina (3 rodadas) sem deixar partidas ativas", tourEnd?.status === "encerrado" && !!tourEnd?.championName, `campeão=${tourEnd?.championName}`);
 
+  // Torneios automáticos de hora em hora: 7 torneios (Bullet 1+0, Blitz
+  // 3+0, Blitz 3+2, Blitz 5+0, Rápidas 10+5, Chess960 Blitz 3+2,
+  // Australiana Blitz 5+0), Suíço, 8 vagas, a cada hora cheia.
+  const hourSpecs = HOURLY_TOURNAMENTS.map((s) => s.timeControl + "/" + s.variant).sort().join(",");
+  check("hora em hora: 7 torneios com os ritmos certos (inclui Blitz 3+0, o que mais jogam)", HOURLY_TOURNAMENTS.length === 7 && hourSpecs === "1+0/padrao,10+5/padrao,3+0/padrao,3+2/chess960,3+2/padrao,5+0/australiana,5+0/padrao", hourSpecs);
+  const fakeHourly = { players: [1, 2, 3, 4, 5, 6, 7, 8].map((id) => ({ id, rating: 1200 + id * 10 })), games: [], tournaments: [], nextTournamentId: 1, nextGameId: 1 };
+  const hourStart = nextHourMs(Date.now());
+  check("hora em hora: cria 7 torneios Suíço, 8 vagas, com início na próxima hora cheia", createHourlyTournaments(fakeHourly, hourStart) === 7 && fakeHourly.tournaments.length === 7 && fakeHourly.tournaments.every((t) => t.format === "suico" && t.spots === 8 && t.status === "inscricoes" && t.startsAt === hourStart && t.auto === true));
+  check("hora em hora: criar duas vezes para a mesma hora não duplica", createHourlyTournaments(fakeHourly, hourStart) === 0 && fakeHourly.tournaments.length === 7);
+  check("hora em hora: hora diferente cria outros 7", createHourlyTournaments(fakeHourly, hourStart + 3600000) === 7 && fakeHourly.tournaments.length === 14);
+  const fakeSettle = { players: [1, 2, 3, 4, 5, 6].map((id) => ({ id, rating: 1300 })), games: [], tournaments: [], nextTournamentId: 1, nextGameId: 1 };
+  const pastHour = hourStartMs(Date.now());
+  createHourlyTournaments(fakeSettle, pastHour);
+  fakeSettle.tournaments[0].players = [1, 2, 3, 4]; fakeSettle.tournaments[0].standings = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  fakeSettle.tournaments[1].players = [1, 2]; fakeSettle.tournaments[1].standings = { 1: 0, 2: 0 };
+  fakeSettle.tournaments.push({ id: 99, name: "Manual", format: "suico", variant: "padrao", timeControl: "5+0", spots: 8, players: [1, 2], creatorId: 1, status: "inscricoes", standings: { 1: 0, 2: 0 }, history: {}, currentRound: 0, pairings: [], championId: null, startsAt: pastHour, createdAt: Date.now() });
+  const settled = settleHourlyTournaments(fakeSettle, Date.now());
+  check("hora em hora: com 4+ jogadores o torneio começa na hora cheia (2 partidas)", settled.started === 1 && fakeSettle.tournaments[0].status === "em-andamento" && fakeSettle.tournaments[0].pairings.length === 2 && fakeSettle.games.length === 2, `iniciados=${settled.started}`);
+  check("hora em hora: com menos de 4 o torneio daquela hora é cancelado", settled.cancelled === 6 && fakeSettle.tournaments.slice(1, 7).every((t) => t.status === "cancelado"), `cancelados=${settled.cancelled}`);
+  check("hora em hora: torneio manual não é afetado (nem começa, nem cancela)", fakeSettle.tournaments[7].status === "inscricoes");
+  const toursHourly = await api("/api/tournaments");
+  // Só contam os com inscrições abertas: os de horas passadas já foram
+  // começados ou cancelados, por isso a contagem não depende da hora em
+  // que a corrida de testes começou.
+  const autoHourly = toursHourly.tournaments.filter((t) => t.auto && t.status === "inscricoes");
+  const autoStarts = [...new Set(autoHourly.map((t) => t.startsAt))];
+  check("hora em hora: o servidor cria os 7 torneios da próxima hora (ao vivo)", autoHourly.length === 7 && autoHourly.every((t) => t.format === "suico" && t.spots === 8 && t.status === "inscricoes"), `auto=${autoHourly.length}`);
+  check("hora em hora: os 7 começam juntos numa hora cheia futura", autoStarts.length === 1 && autoStarts[0] % 3600000 === 0 && autoStarts[0] > Date.now() && autoStarts[0] <= Date.now() + 3600000, `início=${autoStarts[0] ? new Date(autoStarts[0]).toISOString() : "?"}`);
+  check("hora em hora: os 7 têm os ritmos/variantes certos (inclui Blitz 3+0)", autoHourly.map((t) => t.timeControl + "/" + t.variant).sort().join(",") === "1+0/padrao,10+5/padrao,3+0/padrao,3+2/chess960,3+2/padrao,5+0/australiana,5+0/padrao");
+  const hourlyJoin = await post("/api/tournaments/join", { tournamentId: autoHourly[0].id }, t2);
+  check("hora em hora: dá para se inscrever num torneio de hora em hora", hourlyJoin.tournament.players.includes(r2.profile.id));
+  const lobbyTc2 = await api("/api/lobby", { token: t1 });
+  check("ritmo novo: Blitz 3+0 na lista de ritmos (o que mais jogam)", lobbyTc2.timeControls.some((t) => t.key === "3+0" && t.label === "Blitz 3+0"));
+
+  // Pontinhos de destino: /api/legal diz quais destinos são capturas.
+  const capQ1 = await post("/api/queue", { timeControl: "5+0" }, t1);
+  const capQ2 = await post("/api/queue", { timeControl: "5+0" }, t2);
+  const capGameId = capQ2.gameId;
+  const capGame = (await api(`/api/game?id=${capGameId}`, { token: t1 })).game;
+  const capW = capGame.white.id === r1.profile.id ? t1 : t2;
+  const capB = capW === t1 ? t2 : t1;
+  await post("/api/move", { gameId: capGameId, from: "e2", to: "e4" }, capW);
+  await post("/api/move", { gameId: capGameId, from: "d7", to: "d5" }, capB);
+  const capLegal = await api(`/api/legal?id=${capGameId}&from=e4`);
+  check("pontinhos: /api/legal marca a captura em d5 e o avanço e5 como casa vazia", capLegal.moves.includes("e5") && capLegal.moves.includes("d5") && capLegal.captures.includes("d5") && !capLegal.captures.includes("e5"), `moves=${capLegal.moves} captures=${capLegal.captures}`);
+  await post("/api/resign", { gameId: capGameId }, capW);
+
   const live = await api("/api/live");
   check("ao vivo: Mundial Gukesh x Sindarov 3.5 x 5.5", live.world.score.Sindarov === 5.5 && live.world.gamesPlayed === 9);
 
@@ -328,6 +399,17 @@ try {
   const home = await fetch(BASE + "/").then((r) => r.text());
   check("ritmo: página guarda a escolha do ritmo/variante ao recriar os selects (não volta para Bullet)", home.includes("selTc===t.key") && home.includes("tcSel") && home.includes("onchange") && home.includes("Doações") && home.includes("pixKey"));
   check("tabuleiro: a cada 500ms só o relógio é atualizado por texto (tickClocks), sem recriar o tabuleiro", home.includes("tickClocks") && home.includes("setInterval(()=>{if((gameId||botGameId)&&game)tickClocks();},500)") && !home.includes("renderGame($('#app'));},500)"));
+  check("pontinhos: destinos mostram bolinha na casa vazia e anel na captura, sem colorir a casa", home.includes('.sq.legal::after') && home.includes('.sq.legal.capture::after') && home.includes('border-radius:50%') && !home.includes('.sq.legal{box-shadow'));
+  check("pontinhos: cliente separa capturas dos lances legais (legalCaptures)", home.includes('legalCaptures') && home.includes('captures||[]') && home.includes("capture':''"));
+  check("lance otimista: o lance aparece na hora (applyMoveLocal) e a leitura não repõe o tabuleiro enquanto o lance viaja (pendingMove)", home.includes('applyMoveLocal') && home.includes('pendingMove') && home.includes("if(!gameId||pendingMove)return") && home.includes('lastGameSig=gameSig(game)'));
+  check("lance otimista: cobre captura, en passant, roque e promoção no FEN local", home.includes('en passant') && home.includes('roque') && home.includes("promotion.toUpperCase()"));
+  check("atualização ágil: WebSocket volta a ligar se cair (onclose) e o jogo continua a atualizar sem redesenho por segundo", home.includes('ws.onclose') && home.includes('connectWS()') && home.includes('tickClocks'));
+  check("hora em hora: aba Torneios tem secção própria com contagem decrescente para o próximo início", home.includes('Torneios de hora em hora') && home.includes('hourlyCountdown') && home.includes('fmtCountdown') && home.includes('Próximo início em'));
+  check("hora em hora: torneio automático mostra a hora de início e não tem botão de começar (começa sozinho)", home.includes('começa às') && home.includes("t.auto?'':"));
+  check("análise: botão 'Analisar partida' no fim de jogo e nas partidas recentes", home.includes('Analisar partida') && home.includes('data-analyze') && home.includes('analyzeBtn'));
+  check("análise: tela de revisão com tabuleiro, lista de lances, avaliação e precisão", home.includes('renderReview') && home.includes('evalbar') && home.includes('de precisão') && home.includes('cls-blunder') && home.includes('review.ply'));
+  check("migração: buscar dados mostra as partidas para rever no tabuleiro (sem despejo de JSON/PGN)", home.includes('Rever partida') && home.includes('Partidas recentes') && !home.includes('JSON.stringify(r,null,2)'));
+  check("dica: o cliente mostra origem e destino ('mova Torre de e1 para e5')", home.includes('Dica: mova ${r.pieceLabel} de ${r.from} para ${r.to}.'));
   check("seleção: atualização só redesenha com lance novo e nunca apaga a seleção do jogador", home.includes("gameSig") && home.includes("validateSelection") && home.includes("lastGameSig"));
   check("lobby: não recria a tela enquanto o jogador digita ou escolhe num campo", home.includes("interacting") && home.includes("activeElement"));
   check("sem relógio: opção 'Sem relógio' na página inicial", home.includes("Sem relógio"));
@@ -455,6 +537,28 @@ try {
   const playersAfterGuest = (await api("/api/health")).players;
   check("visitante: jogar sem cadastro não cria conta nem entra no ranking", playersAfterGuest === playersBeforeGuest, `jogadores antes=${playersBeforeGuest} depois=${playersAfterGuest}`);
   check("visitante: a tela de login tem o botão 'Jogar sem cadastro' e a tela de visitante tem o convite para criar conta", home.includes("Jogar sem cadastro") && home.includes("guestBtn") && home.includes("renderGuest") && home.includes("Criar conta grátis") && home.includes("xg-guest-mode"));
+
+  // Análise de partida: mate do pastor jogado de verdade, via fila.
+  const anQ1 = await post("/api/queue", { timeControl: "5+0" }, t1);
+  const anQ2 = await post("/api/queue", { timeControl: "5+0" }, t2);
+  const anGameId = anQ2.gameId;
+  const anGame = (await api(`/api/game?id=${anGameId}`, { token: t1 })).game;
+  const anW = anGame.white.id === r1.profile.id ? t1 : t2;
+  const anB = anW === t1 ? t2 : t1;
+  const anMoves = [["e2", "e4"], ["e7", "e5"], ["d1", "h5"], ["b8", "c6"], ["f1", "c4"], ["g8", "f6"], ["h5", "f7"]];
+  for (let i = 0; i < anMoves.length; i++) await post("/api/move", { gameId: anGameId, from: anMoves[i][0], to: anMoves[i][1] }, i % 2 === 0 ? anW : anB);
+  const anEnd = (await api(`/api/game?id=${anGameId}`, { token: t1 })).game;
+  check("análise: mate do pastor termina a partida por xeque-mate", anEnd.status === "finished" && anEnd.result === "1-0");
+  const an = await api(`/api/analysis?gameId=${anGameId}`);
+  check("análise: 7 lances classificados, o último é o melhor lance e há um erro grave", an.moves.length === 7 && an.moves[6].classification === "best" && an.moves.some((m) => m.classification === "blunder"));
+  check("análise: precisão das brancas maior que a das pretas", an.whiteAccuracy > an.blackAccuracy, `brancas=${an.whiteAccuracy}% pretas=${an.blackAccuracy}%`);
+  check("análise: cada lance traz avaliação e FEN para rever a partida", an.moves.every((m) => typeof m.evalCp === "number" && typeof m.fen === "string" && m.fen.includes(" ")) && typeof an.initialEval === "number" && an.initialFen.includes(" "));
+  const anBot = await post("/api/bot/new", { level: "facil", color: "w", timeControl: "none" }, t1);
+  await post("/api/bot/move", { botGameId: anBot.botGame.id, from: "e2", to: "e4" }, t1);
+  const anBotA = await api(`/api/analysis?botGameId=${anBot.botGame.id}`);
+  check("análise: jogo contra o computador também pode ser analisado", anBotA.kind === "bot" && anBotA.moves.length === 2 && anBotA.whiteAccuracy != null);
+  const anMig = await api("/api/migrate/lichess?username=KaiqueMG");
+  check("migração: partidas recentes vêm com lances e FENs para rever no tabuleiro (sem PGN bruto)", Array.isArray(anMig.games) && !anMig.games.some((g) => "pgn" in g) && anMig.games.every((g) => g.moves.length > 0 && g.fens.length === g.moves.length + 1), `partidas=${anMig.games.length}`);
 
   // Tabuleiro virado para quem joga de pretas (o treinador jogou de
   // pretas e via as peças brancas embaixo): renderGame vira o tabuleiro
