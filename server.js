@@ -36,6 +36,9 @@ const HONOR_TITLES = [
   { abbr: "XMN", name: "Xeque Mestre Nacional", min: 2100 },
 ];
 const FOUNDER_RATING = 2500;
+// Doações: chave Pix do fundador, informada por ele para a aba Doações.
+const DONATION_PIX_KEY = "a5db68b3-5472-4f6c-911a-3bda8db37e41";
+const DONATION_AMOUNTS = [2, 5, 10, 25];
 const isFounderName = (n) => String(n ?? "").trim().toLowerCase().replace(/_/g, "").includes("kaique");
 function titleFor(rating, name) {
   // "Honorário" foi removido dos títulos visíveis a pedido do Kaique (2026-12-06).
@@ -49,9 +52,9 @@ function ensureFounderRating(p) {
 }
 
 // ---------- persistência ----------
-let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1 };
+let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], botGames: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1, nextBotGameId: 1 };
 try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
-for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges"]) if (!Array.isArray(db[k])) db[k] = [];
+for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames"]) if (!Array.isArray(db[k])) db[k] = [];
 if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
 function save() { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db)); } catch {} }
 
@@ -359,6 +362,84 @@ function hasActiveGame(playerId) {
   return db.games.some((g) => g.status === "active" && (g.whiteId === playerId || g.blackId === playerId));
 }
 
+
+// ---------- Jogar contra o computador (treino, sem Elo) ----------
+const BOT_LEVELS = {
+  facil: { label: "Fácil" },
+  medio: { label: "Médio" },
+  dificil: { label: "Difícil" },
+};
+const PIECE_VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+function botChooseMove(fen, level) {
+  const chess = new Chess(fen);
+  const moves = chess.moves({ verbose: true });
+  if (!moves.length) return null;
+  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  if (level === "facil") return pick(moves);
+  if (level === "medio") {
+    const caps = moves.filter((m) => m.captured);
+    if (caps.length && Math.random() < 0.7) return pick(caps);
+    const checks = moves.filter((m) => { const c = new Chess(fen); c.move(m); return c.isCheck(); });
+    if (checks.length && Math.random() < 0.5) return pick(checks);
+    return pick(moves);
+  }
+  // Difícil: busca gananciosa de 1 lance (material + mate imediato).
+  const botColor = chess.turn();
+  let best = -Infinity, bestMoves = [];
+  for (const m of moves) {
+    const c = new Chess(fen); c.move(m);
+    if (c.isCheckmate()) return m;
+    let score = 0;
+    for (const row of c.board()) for (const sq of row) if (sq) score += (sq.color === "w" ? 1 : -1) * PIECE_VALUE[sq.type];
+    const v = botColor === "w" ? score : -score;
+    if (v > best) { best = v; bestMoves = [m]; } else if (v === best) bestMoves.push(m);
+  }
+  return pick(bestMoves);
+}
+function botGameOver(chess, moverColor) {
+  if (chess.isCheckmate()) return { result: moverColor === "w" ? "1-0" : "0-1", reason: "checkmate" };
+  if (chess.isStalemate()) return { result: "1/2-1/2", reason: "stalemate" };
+  if (chess.isThreefoldRepetition()) return { result: "1/2-1/2", reason: "repetition" };
+  if (chess.isInsufficientMaterial()) return { result: "1/2-1/2", reason: "material" };
+  if (chess.isDraw()) return { result: "1/2-1/2", reason: "fifty" };
+  return null;
+}
+function toBotState(bg, me) {
+  const chess = new Chess(bg.fen);
+  const clocks = bg.timeControl === "none" ? { whiteMs: null, blackMs: null } : liveClocks(bg, Date.now());
+  const botName = `Computador (${BOT_LEVELS[bg.level]?.label || "Médio"})`;
+  const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: me?.rating ?? 1200, title: me ? titleFor(me.rating, me.name) : null };
+  const bot = { id: 0, name: botName, country: "", rating: 1200, title: null };
+  return {
+    id: bg.id, kind: "bot", fen: bg.fen, moves: parseMoves(bg.moves), status: bg.status,
+    result: bg.result, endReason: bg.endReason, timeControl: bg.timeControl, variant: "padrao",
+    incrementMs: bg.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
+    turn: chess.turn(), myColor: bg.playerColor, level: bg.level, levelLabel: BOT_LEVELS[bg.level]?.label || "Médio",
+    pockets: { white: [], black: [] }, drawOfferForMe: false, iOfferedDraw: false,
+    rematchOfferForMe: false, rematchGameId: null, tournamentId: null,
+    white: bg.playerColor === "w" ? human : bot,
+    black: bg.playerColor === "w" ? bot : human,
+    createdAt: new Date(bg.createdAt).toISOString(),
+  };
+}
+function botApplyMove(bg, move) {
+  const chess = new Chess(bg.fen);
+  const played = chess.move(move);
+  const moves = parseMoves(bg.moves);
+  const now = Date.now();
+  const clocks = bg.timeControl === "none" ? { whiteMs: null, blackMs: null } : liveClocks(bg, now);
+  const moverColor = played.color;
+  Object.assign(bg, {
+    fen: chess.fen(), moves: JSON.stringify([...moves, played.san]),
+    whiteMs: bg.timeControl === "none" ? null : (moverColor === "w" ? Math.max(0, clocks.whiteMs + bg.incrementMs) : clocks.whiteMs),
+    blackMs: bg.timeControl === "none" ? null : (moverColor === "b" ? Math.max(0, clocks.blackMs + bg.incrementMs) : clocks.blackMs),
+    turnStartedAt: now, updatedAt: now,
+  });
+  const over = botGameOver(chess, moverColor);
+  if (over) { bg.status = "finished"; bg.result = over.result; bg.endReason = over.reason; }
+  return played;
+}
+
 // ---------- API ----------
 async function readJson(req) {
   let s = "";
@@ -378,6 +459,7 @@ async function fetchJson(url, timeoutMs = 8000) {
 }
 const routes = {
   "GET /api/health": () => ({ ok: true, app: "Xeque Global", players: db.players.length, games: db.games.length, queue: db.queue.length, tournaments: db.tournaments.length }),
+  "GET /api/donations": () => ({ pixKey: DONATION_PIX_KEY, amounts: DONATION_AMOUNTS, note: "Doação voluntária — não dá nenhuma vantagem no jogo. Ajuda a melhorar o Xeque Global." }),
   "GET /api/me": ({ q, body, headers }) => {
     const me = authPlayer({ q, body, headers });
     return { profile: me ? pubPlayer(me) : null, hasPassword: !!me?.passwordHash, linked: me ? db.linkedAccounts.filter((a) => a.playerId === me.id) : [] };
@@ -572,6 +654,65 @@ const routes = {
     if (c.fromId !== me.id) err("Só quem desafiou pode cancelar.", 403);
     c.status = "cancelled"; save();
     return { ok: true };
+  },
+
+  // --- Jogar contra o computador (treino, sem Elo) ---
+  "POST /api/bot/new": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const level = BOT_LEVELS[body.level] ? body.level : "medio";
+    let playerColor = body.color === "b" ? "b" : body.color === "w" ? "w" : (Math.random() < 0.5 ? "w" : "b");
+    const tcKey = body.timeControl === "none" || !body.timeControl ? "none" : body.timeControl;
+    if (tcKey !== "none" && !TIME_CONTROLS[tcKey]) err("Ritmo inválido.");
+    const tc = tcKey === "none" ? null : TIME_CONTROLS[tcKey];
+    const now = Date.now();
+    const bg = { id: db.nextBotGameId++, playerId: me.id, level, playerColor, timeControl: tcKey, initialMs: tc?.initialMs ?? null, incrementMs: tc?.incrementMs ?? 0, fen: new Chess().fen(), moves: "[]", status: "active", result: null, endReason: null, whiteMs: tc?.initialMs ?? null, blackMs: tc?.initialMs ?? null, turnStartedAt: now, createdAt: now, updatedAt: now };
+    db.botGames.push(bg);
+    // Se o computador é brancas, ele joga primeiro.
+    if (playerColor === "b") {
+      const mv = botChooseMove(bg.fen, level);
+      if (mv) botApplyMove(bg, { from: mv.from, to: mv.to, promotion: mv.promotion || "q" });
+    }
+    save();
+    return { botGame: toBotState(bg, me) };
+  },
+  "GET /api/bot/game": ({ q, headers }) => {
+    const me = authPlayer({ q, headers });
+    const bg = db.botGames.find((x) => x.id === Number(q.id));
+    if (!bg || (me && bg.playerId !== me.id)) return { botGame: null };
+    return { botGame: toBotState(bg, me) };
+  },
+  "POST /api/bot/move": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const bg = db.botGames.find((x) => x.id === Number(body.botGameId));
+    if (!bg || bg.playerId !== me.id) err("Partida contra o computador não encontrada.", 404);
+    if (bg.status !== "active") err("Esta partida já terminou.");
+    const chess = new Chess(bg.fen);
+    if (chess.turn() !== bg.playerColor) err("Agora é a vez do computador.");
+    if (bg.timeControl !== "none") {
+      const clocks = liveClocks(bg, Date.now());
+      const myClock = bg.playerColor === "w" ? clocks.whiteMs : clocks.blackMs;
+      if (myClock <= 0) { bg.status = "finished"; bg.result = bg.playerColor === "w" ? "0-1" : "1-0"; bg.endReason = "timeout"; save(); return { botGame: toBotState(bg, me) }; }
+    }
+    let played;
+    try { played = botApplyMove(bg, { from: body.from, to: body.to, promotion: body.promotion || "q" }); }
+    catch { err("Lance ilegal."); }
+    // O computador responde na hora.
+    if (bg.status === "active") {
+      const mv = botChooseMove(bg.fen, bg.level);
+      if (mv) botApplyMove(bg, { from: mv.from, to: mv.to, promotion: mv.promotion || "q" });
+      else { bg.status = "finished"; bg.result = "1/2-1/2"; bg.endReason = "stalemate"; }
+    }
+    save();
+    return { botGame: toBotState(bg, me) };
+  },
+  "POST /api/bot/resign": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const bg = db.botGames.find((x) => x.id === Number(body.botGameId));
+    if (!bg || bg.playerId !== me.id) err("Partida contra o computador não encontrada.", 404);
+    if (bg.status !== "active") err("Esta partida já terminou.");
+    bg.status = "finished"; bg.result = bg.playerColor === "w" ? "0-1" : "1-0"; bg.endReason = "resign";
+    save();
+    return { botGame: toBotState(bg, me) };
   },
   "GET /api/game": ({ q, headers }) => {
     const game = db.games.find((g) => g.id === Number(q.id));

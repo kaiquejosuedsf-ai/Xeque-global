@@ -88,6 +88,31 @@ try {
   const live = await api("/api/live");
   check("ao vivo: Mundial Gukesh x Sindarov 3.5 x 5.5", live.world.score.Sindarov === 5.5 && live.world.gamesPlayed === 9);
 
+  const don = await api("/api/donations");
+  check("doações: endpoint devolve chave Pix em formato UUID e valores R$2/5/10/25", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(don.pixKey || "") && JSON.stringify(don.amounts) === JSON.stringify([2, 5, 10, 25]));
+  const home = await fetch(BASE + "/").then((r) => r.text());
+  check("ritmo: página guarda a escolha do ritmo/variante ao recriar os selects (não volta para Bullet)", home.includes("selTc===t.key") && home.includes("tcSel") && home.includes("onchange") && home.includes("Doações") && home.includes("pixKey"));
+  check("partida criada na fila usa o ritmo escolhido (Blitz 5+0)", g.timeControl === "5+0");
+
+  // Jogar contra o computador (treino, sem Elo)
+  const eloBeforeBot = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;
+  const botW = await post("/api/bot/new", { level: "facil", color: "w", timeControl: "none" }, t1);
+  check("computador Fácil, jogador de brancas, sem relógio", botW.botGame?.status === "active" && botW.botGame.myColor === "w" && botW.botGame.timeControl === "none");
+  const botM1 = await post("/api/bot/move", { botGameId: botW.botGame.id, from: "e2", to: "e4" }, t1);
+  check("computador Fácil responde após e2-e4", botM1.botGame.moves.length === 2 && botM1.botGame.moves[0] === "e4" && botM1.botGame.status === "active");
+  const botM = await post("/api/bot/new", { level: "medio", color: "w", timeControl: "none" }, t1);
+  const botM2 = await post("/api/bot/move", { botGameId: botM.botGame.id, from: "d2", to: "d4" }, t1);
+  check("computador Médio responde após d2-d4", botM2.botGame.moves.length === 2 && botM2.botGame.status === "active");
+  const botH = await post("/api/bot/new", { level: "dificil", color: "w", timeControl: "none" }, t1);
+  const botH2 = await post("/api/bot/move", { botGameId: botH.botGame.id, from: "e2", to: "e4" }, t1);
+  check("computador Difícil responde após e2-e4", botH2.botGame.moves.length === 2 && botH2.botGame.status === "active");
+  const botB = await post("/api/bot/new", { level: "medio", color: "b", timeControl: "none" }, t1);
+  check("jogador de pretas: computador (brancas) já jogou primeiro", botB.botGame.myColor === "b" && botB.botGame.moves.length === 1);
+  const botR = await post("/api/bot/resign", { botGameId: botW.botGame.id }, t1);
+  check("desistir contra o computador encerra a partida", botR.botGame.status === "finished" && botR.botGame.endReason === "resign");
+  const eloAfterBot = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;
+  check("partida contra o computador não muda o Elo do ranking", eloAfterBot === eloBeforeBot, `Elo antes=${eloBeforeBot} depois=${eloAfterBot}`);
+
   const mig = await api("/api/migrate/lichess?username=KaiqueMG");
   check("migração Lichess KaiqueMG (API ou dado conhecido)", mig.username === "KaiqueMG", `fonte=${mig.source}`);
   const link = await post("/api/migrate/link", { platform: "lichess", username: "KaiqueMG" }, t1);

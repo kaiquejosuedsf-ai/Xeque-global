@@ -51,8 +51,12 @@ if(!guestId){guestId='g-'+Math.random().toString(36).slice(2,12)+Date.now().toSt
 let token=localStorage.getItem('xg-token')||'';
 let profile=null, lobby=null, game=null, gameId=null, selected=null, legal=[], fetchedAt=0;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
+let botGameId=null;
 let learn=null, tournaments=[], liveData=null, authMode='login', authMsg='';
 let challengeName='', challengeMsg='';
+let selTc='', selVar='', selChTc='', selChVar='', selTTc='', selTVar='', selTFmt='';
+let donations=null;
+async function loadDonations(){try{donations=await api('/api/donations');}catch{donations=null;}}
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const headers=()=>({'Content-Type':'application/json', ...(token?{Authorization:'Bearer '+token}:{})});
@@ -65,40 +69,46 @@ function clocksNow(){if(!game)return{whiteMs:0,blackMs:0};const el=Date.now()-fe
 function eyeBtn(id){return `<button type="button" class="eye" data-eye="${id}" title="Mostrar/ocultar senha">👁️</button>`;}
 function bindEyes(root=document){root.querySelectorAll('[data-eye]').forEach(b=>b.onclick=()=>{const i=document.getElementById(b.dataset.eye);if(i)i.type=i.type==='password'?'text':'password';});}
 async function loadMe(){try{const r=await api('/api/me?guestId='+guestId);profile=r.profile;}catch{profile=null;}}
-async function refreshLobby(){try{lobby=await api('/api/lobby?guestId='+guestId);if(lobby.myStatus==='playing'&&lobby.myGameId){openGame(lobby.myGameId);return;}if(!gameId&&view==='jogar')render();}catch(e){}}
+async function refreshLobby(){try{lobby=await api('/api/lobby?guestId='+guestId);if(lobby.myStatus==='playing'&&lobby.myGameId){openGame(lobby.myGameId);return;}if(!gameId&&!botGameId&&view==='jogar')render();}catch(e){}}
 async function refreshGame(){if(!gameId)return;try{const r=await api('/api/game?id='+gameId+'&guestId='+guestId);if(!r.game){gameId=null;render();return;}game=r.game;fetchedAt=Date.now();render();}catch(e){}}
 let ws=null;
 function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=()=>refreshGame();}catch{}}
 function tabsHtml(){
-  const t=[['jogar','🎯 Jogar'],['treino','🧩 Treino'],['torneios','🏆 Torneios'],['aovivo','📺 Ao Vivo'],['migrar','🔄 Migrar'],['perfil','👤 Perfil']];
+  const t=[['jogar','🎯 Jogar'],['treino','🧩 Treino'],['torneios','🏆 Torneios'],['aovivo','📺 Ao Vivo'],['migrar','🔄 Migrar'],['doacoes','💚 Doações'],['perfil','👤 Perfil']];
   return `<div class="tabs">${t.map(([k,l])=>`<button class="${view===k?'':'sec'} ${view===k?'on':''}" data-view="${k}">${l}</button>`).join('')}</div>`;
 }
-function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();render();});}
+function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();if(view==='doacoes')await loadDonations();render();});}
 function render(){
   const app=$('#app');
-  if(gameId&&game){renderGame(app);return;}
+  if((gameId||botGameId)&&game){renderGame(app);return;}
   if(!profile){renderAuth(app);return;}
   let h=tabsHtml();
   if(view==='treino')return renderTraining(app,h);
   if(view==='torneios')return renderTournaments(app,h);
   if(view==='aovivo')return renderLive(app,h);
   if(view==='migrar')return renderMigrate(app,h);
+  if(view==='doacoes')return renderDonations(app,h);
   if(view==='perfil')return renderProfile(app,h);
   // Jogar
   h+=`<div class="card"><b>${esc(profile.name)}</b> <span class="badge">${esc(profile.title?.label||'')}</span> ${profile.title?.founder?'· Fundador':''} · Elo ${profile.rating} · ${profile.wins}V ${profile.draws}E ${profile.losses}D</div>`;
-  h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao">Padrão</option><option value="chess960">Chess960</option><option value="australiana">Australiana</option></select></label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${lobby.myTimeControl}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
+  h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao"${selVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selVar==='australiana'?' selected':''}>Australiana</option></select></label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${lobby.myTimeControl}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
   // Desafio direto: convidar um jogador pelo nome de usuário.
   const ch=lobby?.challenges||{incoming:[],outgoing:[]};
-  h+=`<div class="card"><h2>⚔️ Desafio direto</h2><p class="muted">Desafie um amigo pelo nome de usuário — quem desafia joga de brancas. O desafio vale 5 minutos.</p><div class="row"><input id="chName" placeholder="Nome de usuário do amigo" maxlength="24" value="${esc(challengeName)}"><label>Ritmo <select id="chTc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><label>Variante <select id="chVar"><option value="padrao">Padrão</option><option value="chess960">Chess960</option><option value="australiana">Australiana</option></select></label><button id="chBtn">Desafiar</button></div><span id="chMsg">${challengeMsg?esc(challengeMsg):''}</span>`;
+  h+=`<div class="card"><h2>⚔️ Desafio direto</h2><p class="muted">Desafie um amigo pelo nome de usuário — quem desafia joga de brancas. O desafio vale 5 minutos.</p><div class="row"><input id="chName" placeholder="Nome de usuário do amigo" maxlength="24" value="${esc(challengeName)}"><label>Ritmo <select id="chTc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selChTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="chVar"><option value="padrao"${selChVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selChVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selChVar==='australiana'?' selected':''}>Australiana</option></select></label><button id="chBtn">Desafiar</button></div><span id="chMsg">${challengeMsg?esc(challengeMsg):''}</span>`;
   if(ch.incoming.length)h+=`<h3>Desafios recebidos</h3>${ch.incoming.map(c=>`<div class="row"><span><b>${esc(c.fromName)}</b> (${c.fromRating}) quer jogar com você · ${esc(c.timeControl)} · ${esc(c.variant)}</span><button data-ch-accept="${c.id}">Aceitar</button><button class="sec" data-ch-decline="${c.id}">Recusar</button></div>`).join('')}`;
   if(ch.outgoing.length)h+=`<h3>Desafios enviados</h3>${ch.outgoing.map(c=>`<div class="row"><span>Aguardando <b>${esc(c.toName)}</b> (${c.toRating}) · ${esc(c.timeControl)} · ${esc(c.variant)}</span><button class="sec" data-ch-cancel="${c.id}">Cancelar</button></div>`).join('')}`;
   h+=`</div>`;
+  h+=`<div class="card"><h2>🤖 Jogar contra o computador</h2><p class="muted">Treino — não vale Elo do ranking. O computador responde logo após o seu lance.</p><div class="row"><label>Nível <select id="botLevel"><option value="facil">Fácil</option><option value="medio" selected>Médio</option><option value="dificil">Difícil</option></select></label><label>Cor <select id="botColor"><option value="w">Brancas</option><option value="b">Pretas</option><option value="random" selected>Aleatória</option></select></label><label>Ritmo <select id="botTc"><option value="none" selected>Sem relógio</option>${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select></label><button id="botBtn">Jogar contra o computador</button></div><span id="botMsg"></span></div>`;
   if(lobby){
     if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${g.timeControl} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
     if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.timeControl}</td><td><button class="sec" data-watch="${g.id}">Ver</button></td></tr>`).join('')}</table></div>`;
     if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500. Kaique, fundador, tem 2500 de Elo.</p></div>`;
   }
   app.innerHTML=h; bindTabs(); bindEyes();
+  const tcSel=$('#tcSel'); if(tcSel) tcSel.onchange=(e)=>{selTc=e.target.value;};
+  const varSel=$('#varSel'); if(varSel) varSel.onchange=(e)=>{selVar=e.target.value;};
+  const chTc=$('#chTc'); if(chTc) chTc.onchange=(e)=>{selChTc=e.target.value;};
+  const chVar=$('#chVar'); if(chVar) chVar.onchange=(e)=>{selChVar=e.target.value;};
   const qb=$('#queueBtn'); if(qb) qb.onclick=async()=>{try{const r=await post('/api/queue',{timeControl:$('#tcSel').value,variant:$('#varSel').value});if(r.status==='matched')openGame(r.gameId);else refreshLobby();}catch(e){$('#msg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   const lq=$('#leaveQ'); if(lq) lq.onclick=async()=>{await post('/api/leave-queue',{});refreshLobby();};
   // Desafio direto
@@ -108,6 +118,7 @@ function render(){
   document.querySelectorAll('[data-ch-decline]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/respond',{challengeId:+b.dataset.chDecline,accept:false});challengeMsg='Desafio recusado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
   document.querySelectorAll('[data-ch-cancel]').forEach(b=>b.onclick=async()=>{try{await post('/api/challenge/cancel',{challengeId:+b.dataset.chCancel});challengeMsg='Desafio cancelado.';refreshLobby();}catch(e){challengeMsg=e.message;refreshLobby();}});
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
+  const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
 }
 function renderAuth(app){
   let h=`<div class="card"><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
@@ -180,9 +191,12 @@ async function onPuzzleSquare(sq){
   puzzleSelected=sq;render();
 }
 function renderTournaments(app,h){
-  h+=`<div class="card"><h2>Criar torneio</h2><input id="tname" placeholder="Nome do torneio" maxlength="60"><select id="tfmt"><option value="suico">Suíço</option><option value="mata-mata">Mata-mata</option><option value="round-robin">Todos contra todos</option></select><select id="tvar"><option value="padrao">Padrão</option><option value="chess960">Chess960</option><option value="australiana">Australiana</option></select><select id="ttc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}">${t.label}</option>`).join('')}</select><select id="tspots"><option>4</option><option selected>8</option><option>16</option></select><button id="createT">Criar</button><span id="tmsg"></span></div>`;
+  h+=`<div class="card"><h2>Criar torneio</h2><input id="tname" placeholder="Nome do torneio" maxlength="60"><select id="tfmt"><option value="suico"${selTFmt==='suico'?' selected':''}>Suíço</option><option value="mata-mata"${selTFmt==='mata-mata'?' selected':''}>Mata-mata</option><option value="round-robin"${selTFmt==='round-robin'?' selected':''}>Todos contra todos</option></select><select id="tvar"><option value="padrao"${selTVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selTVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selTVar==='australiana'?' selected':''}>Australiana</option></select><select id="ttc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select><select id="tspots"><option>4</option><option selected>8</option><option>16</option></select><button id="createT">Criar</button><span id="tmsg"></span></div>`;
   h+=tournaments.map(t=>`<div class="card"><b>${esc(t.name)}</b> <span class="muted">${t.format} · ${t.variant} · ${t.timeControl} · ${t.players.length}/${t.spots} · ${t.status}</span>${t.championName?`<p>🏆 Campeão: <b>${esc(t.championName)}</b></p>`:''}<p class="muted">Classificação: ${t.standings.map(s=>`${esc(s.name)} ${s.points}`).join(' · ')||'—'}</p><div class="row"><button class="sec" data-join="${t.id}">Participar</button><button class="sec" data-start="${t.id}">Começar (criador)</button></div>${(t.pairings||[]).map(p=>`<p class="muted">Rodada ${t.currentRound}: ${esc(p.whiteName||'')} x ${esc(p.blackName||'')} ${p.gameId?`<button class="sec" data-watch="${p.gameId}">Ver</button>`:''}</p>`).join('')}</div>`).join('')||'<div class="card"><p class="muted">Nenhum torneio ainda. Crie o primeiro!</p></div>';
   app.innerHTML=h; bindTabs();
+  const tf=$('#tfmt'); if(tf) tf.onchange=(e)=>{selTFmt=e.target.value;};
+  const tv=$('#tvar'); if(tv) tv.onchange=(e)=>{selTVar=e.target.value;};
+  const tt=$('#ttc'); if(tt) tt.onchange=(e)=>{selTTc=e.target.value;};
   $('#createT').onclick=async()=>{try{await post('/api/tournaments',{name:$('#tname').value,format:$('#tfmt').value,variant:$('#tvar').value,timeControl:$('#ttc').value,spots:+$('#tspots').value});await loadTournaments();render();}catch(e){$('#tmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   document.querySelectorAll('[data-join]').forEach(b=>b.onclick=async()=>{try{await post('/api/tournaments/join',{tournamentId:+b.dataset.join});await loadTournaments();render();}catch(e){alert(e.message);}});
   document.querySelectorAll('[data-start]').forEach(b=>b.onclick=async()=>{try{await post('/api/tournaments/start',{tournamentId:+b.dataset.start});await loadTournaments();render();}catch(e){alert(e.message);}});
@@ -194,6 +208,19 @@ function renderLive(app,h){
   h+=`<div class="card"><h2>Partidas ao vivo do Xeque Global</h2>${(liveData?.liveGames||[]).map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.white.name)} x ${esc(g.black.name)}</button><span class="muted">${g.timeControl} · ${g.moves.length} lances</span></div>`).join('')||'<p class="muted">Nenhuma partida ao vivo agora.</p>'}</div>`;
   app.innerHTML=h; bindTabs();
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
+}
+function renderDonations(app,h){
+  const d=donations;
+  h+=`<div class="card"><h2>💚 Doações</h2><p>Doar é <b>voluntário</b> e <b>não dá nenhuma vantagem no jogo</b>. Sua doação ajuda a melhorar o Xeque Global: manter o servidor no ar, corrigir erros e criar novidades como treino, torneios e o Ao Vivo.</p>`;
+  if(d){
+    h+=`<p>Valores sugeridos:</p><div class="row">${d.amounts.map(v=>`<button class="sec" data-amt="${v}">R$ ${v}</button>`).join('')}</div><p>Chave Pix para doar:</p><p><code id="pixKey" style="word-break:break-all">${esc(d.pixKey)}</code></p><div class="row"><button id="copyPix">📋 Copiar chave Pix</button><span id="copyMsg"></span></div><p class="muted">Copie a chave Pix e faça a doação no app do seu banco, com o valor que quiser. ${esc(d.note||'')}</p>`;
+  } else {
+    h+=`<p class="muted">Carregando dados da doação…</p>`;
+  }
+  h+=`</div>`;
+  app.innerHTML=h; bindTabs();
+  document.querySelectorAll('[data-amt]').forEach(b=>b.onclick=()=>{const m=$('#copyMsg');if(m)m.innerHTML=`Valor sugerido: <b>R$ ${b.dataset.amt}</b> — copie a chave Pix abaixo e doe no app do banco.`;});
+  const cp=$('#copyPix'); if(cp) cp.onclick=async()=>{try{await navigator.clipboard.writeText(donations.pixKey);$('#copyMsg').innerHTML='<span class="ok">Chave Pix copiada!</span>';}catch{$('#copyMsg').innerHTML='<span class="err">Não foi possível copiar. Selecione a chave e copie manualmente.</span>';}};
 }
 function renderMigrate(app,h){
   h+=`<div class="card"><h2>🔄 Migrar conta</h2><p class="muted">Vincule sua conta do Lichess ou do Chess.com só com o nome de usuário — sem senha de lá. O Xeque Global <b>não é afiliado</b> ao Lichess nem ao Chess.com, e a migração não transfere a conta nem o rating oficial: ela importa dados públicos (rating, partidas, aberturas) e cria problemas de treino nas suas fraquezas.</p>
@@ -216,9 +243,10 @@ function renderGame(app){
   const c=clocksNow();const b=fenBoard(game.fen);
   const me=game.myColor;const myTurn=game.status==='active'&&me&&game.turn===me;
   const resultTxt=game.status==='finished'?(game.result==='1-0'?'Brancas venceram':game.result==='0-1'?'Pretas venceram':'Empate')+' ('+(game.endReason||'')+')':'';
-  let h=`<div class="card"><div class="clocks">
+  const isBot=game.kind==='bot';
+  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador — ${esc(game.levelLabel||'')}</b> · treino, sem Elo</p>`:''}${(isBot&&game.timeControl==='none')?'<p class="muted">Sem relógio</p>':`<div class="clocks">
     <span class="clock ${game.turn==='b'&&game.status==='active'?'turn':''} ${c.blackMs<30000?'low':''}">♚ ${esc(game.black.name)} (${game.black.rating}) — ${fmt(c.blackMs)}</span>
-    <span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span></div>
+    <span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span></div>`}
   <p class="muted">${game.timeControl} · ${game.variant||'padrao'} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>
   <div class="board">`;
   for(let r=0;r<8;r++)for(let col=0;col<8;col++){
@@ -229,11 +257,13 @@ function renderGame(app){
   if(game.variant==='australiana')h+=`<p class="muted">Bolso — Brancas: ${game.pockets.white.join(', ')||'vazio'} · Pretas: ${game.pockets.black.join(', ')||'vazio'} — para largar uma peça, toque nela no bolso e depois numa casa vazia.</p><div class="row">${(me==='w'?game.pockets.white:me==='b'?game.pockets.black:[]).map(p=>`<button data-drop="${p}">${PIECES[me==='w'?p.toUpperCase():p.toLowerCase()]}</button>`).join('')}</div>`;
   h+=`<div class="row">`;
   if(game.status==='active'&&me){
-    h+=`<button id="drawBtn">Propor empate</button><button class="sec" id="resignBtn">Desistir</button>`;
+    if(!isBot)h+=`<button id="drawBtn">Propor empate</button>`;
+    h+=`<button class="sec" id="resignBtn">Desistir</button>`;
     if(game.drawOfferForMe)h+=`<button id="accDraw">Aceitar empate</button><button class="sec" id="decDraw">Recusar empate</button>`;
   }
   if(game.status==='finished'&&me){
-    h+=`<button id="rematchBtn">Pedir revanche</button>`;
+    if(isBot)h+=`<button id="newBotBtn">Novo jogo contra o computador</button>`;
+    else h+=`<button id="rematchBtn">Pedir revanche</button>`;
     if(game.rematchGameId)h+=`<button id="goRematch">Ir para a revanche</button>`;
   }
   h+=`<button class="sec" id="backBtn">Voltar ao lobby</button></div><span id="msg"></span></div>`;
@@ -241,12 +271,13 @@ function renderGame(app){
   document.querySelectorAll('.sq').forEach(el=>el.onclick=()=>onSquare(el.dataset.sq));
   document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});
   const db=$('#drawBtn');if(db)db.onclick=async()=>{await post('/api/draw-offer',{gameId});refreshGame();};
-  const rb=$('#resignBtn');if(rb)rb.onclick=async()=>{if(confirm('Desistir da partida?')){await post('/api/resign',{gameId});refreshGame();}};
+  const rb=$('#resignBtn');if(rb)rb.onclick=async()=>{if(confirm('Desistir da partida?')){if(isBot){const r=await post('/api/bot/resign',{botGameId});game=r.botGame;render();}else{await post('/api/resign',{gameId});refreshGame();}}};
+  const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;selected=null;render();refreshLobby();};
   const ad=$('#accDraw');if(ad)ad.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:true});refreshGame();};
   const dd=$('#decDraw');if(dd)dd.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:false});refreshGame();};
   const rm=$('#rematchBtn');if(rm)rm.onclick=async()=>{const r=await post('/api/rematch',{gameId});game=r.game;if(game.rematchGameId)openGame(game.rematchGameId);else refreshGame();};
   const gr=$('#goRematch');if(gr)gr.onclick=()=>openGame(game.rematchGameId);
-  $('#backBtn').onclick=()=>{gameId=null;game=null;selected=null;render();refreshLobby();};
+  $('#backBtn').onclick=()=>{gameId=null;botGameId=null;game=null;selected=null;render();refreshLobby();};
 }
 async function onSquare(sq){
   if(!game||game.status!=='active'||!game.myColor||game.turn!==game.myColor)return;
@@ -259,7 +290,7 @@ async function onSquare(sq){
     const from=selected,to=sq;selected=null;legal=[];
     let promotion;const piece=fenBoard(game.fen)[8-(+from[1])]['abcdefgh'.indexOf(from[0])];
     if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
-    try{const r=await post('/api/move',{gameId,from,to,promotion});game=r.game;fetchedAt=Date.now();render();}
+    try{const r=game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});game=game.kind==='bot'?r.botGame:r.game;fetchedAt=Date.now();render();}
     catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}
     return;
   }
@@ -274,7 +305,7 @@ document.addEventListener('click',e=>{if(e.target&&e.target.id==='installBtn'&&d
 if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
 (async()=>{await loadMe();await refreshLobby();connectWS();
   setInterval(()=>{if(gameId)refreshGame();else if(view==='jogar'&&profile)refreshLobby();},3000);
-  setInterval(()=>{if(gameId&&game)renderGame($('#app'));},500);
+  setInterval(()=>{if((gameId||botGameId)&&game)renderGame($('#app'));},500);
 })();
 </script>
 </body>
