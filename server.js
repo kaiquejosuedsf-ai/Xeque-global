@@ -484,7 +484,12 @@ const routes = {
   },
   "POST /api/login": async ({ body }) => {
     const p = playerByName(body.username || body.name);
-    if (!p || !p.passwordHash) err("Usuário ou senha incorretos.", 401);
+    // Conta inexistente é um caso diferente de senha errada: no plano free
+    // do Render o data.json é apagado a cada redeploy, então a conta pode
+    // simplesmente não existir mais — dizer isso claramente, em vez do
+    // erro genérico, para o jogador saber que precisa recriar a conta.
+    if (!p) err("Essa conta não existe neste servidor — crie a conta novamente.", 404);
+    if (!p.passwordHash) err("Essa conta não tem senha. Crie a conta novamente.", 401);
     if (!verifyPassword(String(body.password || ""), p)) err("Usuário ou senha incorretos.", 401);
     ensureFounderRating(p);
     const token = newToken(); db.sessions[token] = p.id; save();
@@ -985,7 +990,10 @@ const server = http.createServer(async (req, res) => {
     let file = url.pathname === "/" ? "/index.html" : url.pathname;
     const fp = path.join(PUBLIC_DIR, decodeURIComponent(file));
     if (!fp.startsWith(PUBLIC_DIR) || !fs.existsSync(fp) || fs.statSync(fp).isDirectory()) { res.writeHead(404); return res.end("Não encontrado"); }
-    res.writeHead(200, { "Content-Type": MIME[path.extname(fp)] || "application/octet-stream" });
+    // index.html e sw.js nunca ficam em cache do navegador: o celular tem
+    // que buscar a versão nova a cada abertura do site.
+    const noCache = file === "/index.html" || file === "/sw.js";
+    res.writeHead(200, { "Content-Type": MIME[path.extname(fp)] || "application/octet-stream", ...(noCache ? { "Cache-Control": "no-cache" } : {}) });
     fs.createReadStream(fp).pipe(res);
   } catch (e) {
     send(res, e.status || 500, { error: e.message || "Erro interno" });

@@ -25,6 +25,8 @@ try {
   t2 = r2.token; check("registro jogador 2", r2.profile.rating === 1200);
   const bad = await post("/api/login", { username: u1, password: "errada" }).then(() => false).catch(() => true);
   check("login com senha errada é recusado", bad);
+  const noAcct = await post("/api/login", { username: "Ninguem" + tag, password: "qualquer" }).then(() => "").catch((e) => e.message);
+  check("login de conta inexistente avisa que a conta não existe (não erro genérico)", noAcct.includes("não existe neste servidor") && noAcct.includes("crie a conta novamente"));
   const founder = await post("/api/register", { username: "KaiqueTeste" + tag, password: "senha123" });
   check("fundador Kaique começa com 2500 Elo", founder.profile.rating === 2500 && founder.profile.title?.abbr === "XGM", `Elo=${founder.profile.rating}`);
 
@@ -121,7 +123,17 @@ try {
   check("seleção: atualização só redesenha com lance novo e nunca apaga a seleção do jogador", home.includes("gameSig") && home.includes("validateSelection") && home.includes("lastGameSig"));
   check("lobby: não recria a tela enquanto o jogador digita ou escolhe num campo", home.includes("interacting") && home.includes("activeElement"));
   check("sem relógio: opção 'Sem relógio' na página inicial", home.includes("Sem relógio"));
+  const sw = await fetch(BASE + "/sw.js").then((r) => r.text());
+  check("service worker: cache v2 e index.html network-first (nunca serve versão velha)", sw.includes("xeque-global-v2") && sw.includes("network-first") && sw.includes('url.pathname === "/index.html"'));
+  check("tela de login: mostra Doações com Pix e aviso do plano gratuito, sem precisar entrar", home.includes("Copiar chave Pix") && home.includes("plano gratuito") && home.includes("crie a conta novamente"));
   check("partida criada na fila usa o ritmo escolhido (Blitz 5+0)", g.timeControl === "5+0");
+  const q31 = await post("/api/queue", { timeControl: "3+2" }, t1);
+  check("jogador 1 entra na fila Blitz 3+2", q31.status === "queued");
+  const q32 = await post("/api/queue", { timeControl: "3+2" }, t2);
+  check("fila 3+2 casa a partida com o ritmo 3+2 (não volta para Bullet 1+0)", q32.status === "matched" && q32.gameId);
+  const g32 = (await api(`/api/game?id=${q32.gameId}`, { token: t1 })).game;
+  check("partida 3+2 criada com relógio 3+2", g32.timeControl === "3+2" && g32.whiteMs === 180000);
+  await post("/api/resign", { gameId: q32.gameId }, t1);
 
   // Jogar contra o computador (treino, sem Elo)
   const eloBeforeBot = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;

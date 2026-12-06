@@ -54,8 +54,14 @@ let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=n
 let botGameId=null;
 let learn=null, tournaments=[], liveData=null, authMode='login', authMsg='';
 let challengeName='', challengeMsg='';
-let selTc='', selVar='', selChTc='', selChVar='', selTTc='', selTVar='', selTFmt='';
+// A escolha de ritmo/variante fica guardada no aparelho (localStorage):
+// nem a atualização do lobby a cada 3 segundos, nem recarregar a página,
+// nem uma versão nova do site voltam o ritmo para o Bullet 1+0.
+const savedSel=(k)=>localStorage.getItem('xg-sel-'+k)||'';
+const saveSel=(k,v)=>localStorage.setItem('xg-sel-'+k,v);
+let selTc=savedSel('tc'), selVar=savedSel('var'), selChTc=savedSel('chtc'), selChVar=savedSel('chvar'), selTTc=savedSel('ttc'), selTVar=savedSel('tvar'), selTFmt=savedSel('tfmt');
 let donations=null;
+let donationsLoading=false;
 async function loadDonations(){try{donations=await api('/api/donations');}catch{donations=null;}}
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -137,10 +143,10 @@ function render(){
     if(lobby.leaderboard.length)h+=`<div class="card"><h2>Ranking global</h2><table>${lobby.leaderboard.map((p,i)=>`<tr><td>${i+1}º</td><td>${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td></tr>`).join('')}</table><p class="muted">Títulos: XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500. Kaique, fundador, tem 2500 de Elo.</p></div>`;
   }
   app.innerHTML=h; bindTabs(); bindEyes();
-  const tcSel=$('#tcSel'); if(tcSel) tcSel.onchange=(e)=>{selTc=e.target.value;};
-  const varSel=$('#varSel'); if(varSel) varSel.onchange=(e)=>{selVar=e.target.value;};
-  const chTc=$('#chTc'); if(chTc) chTc.onchange=(e)=>{selChTc=e.target.value;};
-  const chVar=$('#chVar'); if(chVar) chVar.onchange=(e)=>{selChVar=e.target.value;};
+  const tcSel=$('#tcSel'); if(tcSel) tcSel.onchange=(e)=>{selTc=e.target.value;saveSel('tc',selTc);};
+  const varSel=$('#varSel'); if(varSel) varSel.onchange=(e)=>{selVar=e.target.value;saveSel('var',selVar);};
+  const chTc=$('#chTc'); if(chTc) chTc.onchange=(e)=>{selChTc=e.target.value;saveSel('chtc',selChTc);};
+  const chVar=$('#chVar'); if(chVar) chVar.onchange=(e)=>{selChVar=e.target.value;saveSel('chvar',selChVar);};
   const qb=$('#queueBtn'); if(qb) qb.onclick=async()=>{try{const r=await post('/api/queue',{timeControl:$('#tcSel').value,variant:$('#varSel').value});if(r.status==='matched')openGame(r.gameId);else refreshLobby();}catch(e){$('#msg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   const lq=$('#leaveQ'); if(lq) lq.onclick=async()=>{await post('/api/leave-queue',{});refreshLobby();};
   // Desafio direto
@@ -153,6 +159,9 @@ function render(){
   const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
 }
 function renderAuth(app){
+  // Se a doação ainda não carregou (ex.: primeira abertura), busca agora
+  // e redesenha só a tela de login quando chegar — sem tocar no login.
+  if(!donations&&!donationsLoading){donationsLoading=true;loadDonations().then(()=>{donationsLoading=false;if(!profile)render();});}
   let h=`<div class="card"><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
   h+=`<div class="row"><button class="${authMode==='login'?'':'sec'}" data-auth="login">Entrar</button><button class="${authMode==='register'?'':'sec'}" data-auth="register">Criar conta</button><button class="sec" data-auth="recover">Esqueci a senha</button></div>`;
   if(authMode==='recover'){
@@ -160,8 +169,15 @@ function renderAuth(app){
   } else {
     h+=`<input id="u" placeholder="Nome de usuário" maxlength="24">${authMode==='register'?'<input id="ct" placeholder="País (ex.: Brasil)">':''}<span class="pw"><input type="password" id="pw" placeholder="Senha">${eyeBtn('pw')}</span><button id="doAuth">${authMode==='login'?'Entrar':'Criar conta'}</button>`;
   }
-  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p></div>`;
+  h+=`<p id="amsg">${authMsg?esc(authMsg):''}</p><p class="muted">Sua senha fica guardada só como hash, nunca em texto claro. Ninguém entra na sua conta só digitando seu nome.</p><p class="muted">⚠️ No plano gratuito, as contas podem ser apagadas quando o site atualiza. Se o login disser que a conta não existe, crie a conta novamente com o mesmo nome — o fundador Kaique volta com 2500 de Elo.</p></div>`;
+  // Doações já na tela de login: não precisa entrar na conta para doar.
+  if(donations){
+    h+=`<div class="card"><h2>💚 Doações</h2><p class="muted">Doar é voluntário e não dá nenhuma vantagem no jogo. Ajuda a manter o Xeque Global no ar e a melhorar o site.</p><p>Chave Pix:</p><p><code id="pixKey" style="word-break:break-all">${esc(donations.pixKey)}</code></p><div class="row"><button id="copyPix">📋 Copiar chave Pix</button><span id="copyMsg"></span></div></div>`;
+  } else {
+    h+=`<div class="card"><h2>💚 Doações</h2><p class="muted">Carregando dados da doação…</p></div>`;
+  }
   app.innerHTML=h; bindEyes();
+  const cp=$('#copyPix'); if(cp) cp.onclick=async()=>{try{await navigator.clipboard.writeText(donations.pixKey);$('#copyMsg').innerHTML='<span class="ok">Chave Pix copiada!</span>';}catch{$('#copyMsg').innerHTML='<span class="err">Não foi possível copiar. Selecione a chave e copie manualmente.</span>';}};
   document.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>{authMode=b.dataset.auth;authMsg='';render();});
   $('#doAuth').onclick=async()=>{
     try{
@@ -226,9 +242,9 @@ function renderTournaments(app,h){
   h+=`<div class="card"><h2>Criar torneio</h2><input id="tname" placeholder="Nome do torneio" maxlength="60"><select id="tfmt"><option value="suico"${selTFmt==='suico'?' selected':''}>Suíço</option><option value="mata-mata"${selTFmt==='mata-mata'?' selected':''}>Mata-mata</option><option value="round-robin"${selTFmt==='round-robin'?' selected':''}>Todos contra todos</option></select><select id="tvar"><option value="padrao"${selTVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selTVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selTVar==='australiana'?' selected':''}>Australiana</option></select><select id="ttc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select><select id="tspots"><option>4</option><option selected>8</option><option>16</option></select><button id="createT">Criar</button><span id="tmsg"></span></div>`;
   h+=tournaments.map(t=>`<div class="card"><b>${esc(t.name)}</b> <span class="muted">${t.format} · ${t.variant} · ${tcLabel(t.timeControl)} · ${t.players.length}/${t.spots} · ${t.status}</span>${t.championName?`<p>🏆 Campeão: <b>${esc(t.championName)}</b></p>`:''}<p class="muted">Classificação: ${t.standings.map(s=>`${esc(s.name)} ${s.points}`).join(' · ')||'—'}</p><div class="row"><button class="sec" data-join="${t.id}">Participar</button><button class="sec" data-start="${t.id}">Começar (criador)</button></div>${(t.pairings||[]).map(p=>`<p class="muted">Rodada ${t.currentRound}: ${esc(p.whiteName||'')} x ${esc(p.blackName||'')} ${p.gameId?`<button class="sec" data-watch="${p.gameId}">Ver</button>`:''}</p>`).join('')}</div>`).join('')||'<div class="card"><p class="muted">Nenhum torneio ainda. Crie o primeiro!</p></div>';
   app.innerHTML=h; bindTabs();
-  const tf=$('#tfmt'); if(tf) tf.onchange=(e)=>{selTFmt=e.target.value;};
-  const tv=$('#tvar'); if(tv) tv.onchange=(e)=>{selTVar=e.target.value;};
-  const tt=$('#ttc'); if(tt) tt.onchange=(e)=>{selTTc=e.target.value;};
+  const tf=$('#tfmt'); if(tf) tf.onchange=(e)=>{selTFmt=e.target.value;saveSel('tfmt',selTFmt);};
+  const tv=$('#tvar'); if(tv) tv.onchange=(e)=>{selTVar=e.target.value;saveSel('tvar',selTVar);};
+  const tt=$('#ttc'); if(tt) tt.onchange=(e)=>{selTTc=e.target.value;saveSel('ttc',selTTc);};
   $('#createT').onclick=async()=>{try{await post('/api/tournaments',{name:$('#tname').value,format:$('#tfmt').value,variant:$('#tvar').value,timeControl:$('#ttc').value,spots:+$('#tspots').value});await loadTournaments();render();}catch(e){$('#tmsg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   document.querySelectorAll('[data-join]').forEach(b=>b.onclick=async()=>{try{await post('/api/tournaments/join',{tournamentId:+b.dataset.join});await loadTournaments();render();}catch(e){alert(e.message);}});
   document.querySelectorAll('[data-start]').forEach(b=>b.onclick=async()=>{try{await post('/api/tournaments/start',{tournamentId:+b.dataset.start});await loadTournaments();render();}catch(e){alert(e.message);}});
@@ -336,7 +352,7 @@ let deferredPrompt=null;
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;const b=$('#installBtn');if(b)b.style.display='inline-block';});
 document.addEventListener('click',e=>{if(e.target&&e.target.id==='installBtn'&&deferredPrompt){deferredPrompt.prompt();}});
 if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
-(async()=>{await loadMe();await refreshLobby();connectWS();
+(async()=>{await loadMe();await loadDonations();await refreshLobby();connectWS();
   setInterval(()=>{if(gameId)refreshGame();else if(view==='jogar'&&profile)refreshLobby();},3000);
   // A cada 500ms só o relógio é atualizado (texto). O tabuleiro não é
   // recriado: ele só redesenha quando chega um lance novo.
