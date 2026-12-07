@@ -72,6 +72,10 @@
   .muted{color:#aaa;font-size:14px} .err{color:#ff8080} .ok{color:#8fce6e}
   /* Jogadores online agora, bem visível no topo da aba Jogar. */
   .online{font-size:17px;font-weight:700;background:#1e3a1e;border-radius:8px;padding:8px 12px}
+  /* Chat global: lista de mensagens com rolagem e nomes clicáveis. */
+  .chat-list{max-height:320px;overflow-y:auto}
+  .chat-msg{padding:6px 0;border-bottom:1px solid #2a2725}
+  .chat-name{cursor:pointer}
   /* Aviso de xeque na partida: faixa bem visível, para quem está em
      xeque e para quem deu o xeque. O som de xeque já existia. */
   .check-banner{background:#8a6d1f;color:#fff;font-weight:700;font-size:17px;border-radius:8px;padding:10px 12px;margin:8px 0;text-align:center}
@@ -150,6 +154,12 @@ let hourlyNextStart=null;
 let review=null;
 let lastMigrate=null;
 let challengeName='', challengeMsg='';
+// Chat global: as últimas 100 mensagens de todos os jogadores logados.
+// O refresh só redesenha a aba se o jogador não estiver a digitar.
+let chat=null, chatSig='', chatMsg='';
+async function loadChat(){try{chat=(await api('/api/chat')).messages;}catch{chat=null;}}
+async function refreshChat(){try{const m=(await api('/api/chat')).messages;const sig=JSON.stringify(m);if(sig!==chatSig){chat=m;chatSig=sig;if(view==='chat'&&!gameId&&!botGameId){const ae=document.activeElement;const typing=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA')&&$('#app')?.contains(ae);if(!typing)render();}}}catch(e){}}
+const fmtChatTime=iso=>{try{return new Date(iso).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});}catch{return '';}};
 // A escolha de ritmo/variante fica guardada no aparelho (localStorage):
 // nem a atualização do lobby a cada 3 segundos, nem recarregar a página,
 // nem uma versão nova do site voltam o ritmo para o Bullet 1+0.
@@ -206,15 +216,16 @@ async function refreshGame(){if(!gameId||pendingMove)return;try{const r=await ap
   if(game&&sig===lastGameSig){game=r.game;tickClocks();return;} // nada mudou: só o relógio
   game=r.game;lastGameSig=sig;validateSelection();render();maybePlayPremove();}catch(e){}}
 let ws=null;
-function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(token)ws.send(JSON.stringify({type:'presence',token}));if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=()=>refreshGame();ws.onclose=()=>{setTimeout(()=>{if(!ws||ws.readyState===3)connectWS();},3000);};}catch{}}
+function connectWS(){try{ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws');ws.onopen=()=>{if(token)ws.send(JSON.stringify({type:'presence',token}));if(gameId)ws.send(JSON.stringify({type:'watch',gameId}));};ws.onmessage=(ev)=>{try{const m=JSON.parse(String(ev.data));if(m.type==='chat'){refreshChat();return;}}catch{} refreshGame();};ws.onclose=()=>{setTimeout(()=>{if(!ws||ws.readyState===3)connectWS();},3000);};}catch{}}
 function tabsHtml(){
   // Abas iguais às da versão Muse, na mesma ordem e com os mesmos
-  // rótulos — incluindo o "Sair" no fim da barra.
-  const t=[['jogar','♟ Jogar'],['treino','🎯 Treino'],['torneios','🏆 Torneios'],['aovivo','🔴 Ao Vivo'],['migrar','🔗 Migração'],['doacoes','❤️ Doações'],['perfil','Perfil'],['sair','Sair']];
+  // rótulos — incluindo o "Sair" no fim da barra. O Chat global é aba
+  // nova do servidor (a versão Muse ainda vai espelhar).
+  const t=[['jogar','♟ Jogar'],['chat','💬 Chat global'],['treino','🎯 Treino'],['torneios','🏆 Torneios'],['aovivo','🔴 Ao Vivo'],['migrar','🔗 Migração'],['doacoes','❤️ Doações'],['perfil','Perfil'],['sair','Sair']];
   return `<div class="tabs">${t.map(([k,l])=>`<button class="${view===k?'':'sec'} ${view===k?'on':''}" data-view="${k}">${l}</button>`).join('')}</div>`;
 }
 async function doLogout(){await post('/api/logout',{});token='';localStorage.removeItem('xg-token');profile=null;view='jogar';authMode='login';guestMode=false;localStorage.removeItem('xg-guest-mode');render();}
-function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{if(b.dataset.view==='sair'){await doLogout();return;}review=null;view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();if(view==='doacoes')await loadDonations();render();});}
+function bindTabs(){document.querySelectorAll('[data-view]').forEach(b=>b.onclick=async()=>{if(b.dataset.view==='sair'){await doLogout();return;}review=null;view=b.dataset.view;if(view==='treino')await loadTraining();if(view==='torneios')await loadTournaments();if(view==='aovivo')await loadLive();if(view==='chat')await loadChat();if(view==='doacoes')await loadDonations();render();});}
 function render(){
   const app=$('#app');
   if(review){renderReview(app);return;}
@@ -224,6 +235,7 @@ function render(){
   if(view==='treino')return renderTraining(app,h);
   if(view==='torneios')return renderTournaments(app,h);
   if(view==='aovivo')return renderLive(app,h);
+  if(view==='chat')return renderChat(app,h);
   if(view==='migrar')return renderMigrate(app,h);
   if(view==='doacoes')return renderDonations(app,h);
   if(view==='perfil')return renderProfile(app,h);
@@ -260,6 +272,22 @@ function render(){
   document.querySelectorAll('[data-watch]').forEach(b=>b.onclick=()=>openGame(+b.dataset.watch));
   document.querySelectorAll('[data-analyze]').forEach(b=>b.onclick=async()=>{try{const a=await api('/api/analysis?gameId='+b.dataset.analyze);review=analysisToReview(a,'lobby');render();}catch(e){alert(e.message);}});
   const botBtn=$('#botBtn'); if(botBtn) botBtn.onclick=async()=>{try{const r=await post('/api/bot/new',{level:$('#botLevel').value,color:$('#botColor').value,timeControl:$('#botTc').value});botGameId=r.botGame.id;game=r.botGame;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;fetchedAt=Date.now();render();}catch(e){const m=$('#botMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+}
+function renderChat(app,h){
+  h+=`<div class="card"><h2>💬 Chat global</h2><p class="muted">Converse com todos os jogadores do Xeque Global e desafie quem estiver por aqui para uma partida. Clique no nome de um jogador (ou no botão Desafiar) para abrir o desafio direto com ele.</p>`;
+  if(chat===null)h+=`<p class="muted">Carregando o chat…</p>`;
+  else h+=`<div id="chatList" class="chat-list">${chat.length?chat.map(m=>`<div class="chat-msg"><b class="chat-name" data-chat-name="${esc(m.name)}">${esc(m.name)}</b>${m.title?` <span class="badge">${esc(m.title)}</span>`:''} <span class="muted">Elo ${m.rating} · ${esc(fmtChatTime(m.createdAt))}</span><br><span>${esc(m.text)}</span>${m.playerId===profile?.id?'':` <button class="sec" data-chat-challenge="${esc(m.name)}">⚔️ Desafiar</button>`}</div>`).join(''):'<p class="muted">Ainda não há mensagens. Seja o primeiro a dizer olá!</p>'}</div>`;
+  h+=`<div class="row"><input id="chatInput" placeholder="Escreva uma mensagem…" maxlength="500"><button id="chatSend">Enviar</button></div><span id="chatMsg">${chatMsg?esc(chatMsg):''}</span><p class="muted">Máximo de 500 caracteres · 1 mensagem a cada 2 segundos.</p></div>`;
+  app.innerHTML=h; bindTabs();
+  const list=$('#chatList'); if(list) list.scrollTop=list.scrollHeight;
+  const sendChat=async()=>{const inp=$('#chatInput');if(!inp)return;const text=inp.value.trim();if(!text)return;try{await post('/api/chat',{text});inp.value='';chatMsg='';await refreshChat();}catch(e){chatMsg=e.message;const m=$('#chatMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  const sendBtn=$('#chatSend'); if(sendBtn) sendBtn.onclick=sendChat;
+  const inp=$('#chatInput'); if(inp) inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();sendChat();}});
+  // Desafiar a partir do chat: abre o desafio direto (aba Jogar) com o
+  // nome já preenchido — é só escolher o ritmo e clicar em Desafiar.
+  const openChallenge=(name)=>{challengeName=name;challengeMsg='';view='jogar';render();refreshLobby();const el=$('#chName');if(el)el.focus();};
+  document.querySelectorAll('[data-chat-challenge]').forEach(b=>b.onclick=()=>openChallenge(b.dataset.chatChallenge));
+  document.querySelectorAll('[data-chat-name]').forEach(b=>b.onclick=()=>openChallenge(b.dataset.chatName));
 }
 function renderAuth(app){
   let h=`<div class="card"><h1>Xeque Global</h1><p class="muted">Xadrez online · Brasil e mundo</p><p><b>Bem-vindo ao Xeque Global</b></p><p class="muted">Partidas ao vivo contra jogadores do Brasil e do mundo, com relógio, ranking e revanche — só no Xeque Global.</p><ul><li>Partidas ao vivo em Bullet, Blitz, Rápidas e Clássico, com ranking de Elo e titulações.</li><li>Treino diário com problemas, aulas de aberturas e lições para iniciantes.</li><li>Torneios em vários formatos e variantes, como Chess960 e Australiana.</li><li>Mundial ao vivo — acompanhe o Campeonato Mundial lance a lance.</li></ul><h2>${authMode==='login'?'Entrar no Xeque Global':authMode==='register'?'Criar conta':'Esqueci a senha'}</h2>`;
@@ -771,7 +799,7 @@ window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPro
 document.addEventListener('click',e=>{if(e.target&&e.target.id==='installBtn'&&deferredPrompt){deferredPrompt.prompt();}});
 if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
 (async()=>{await loadMe();await loadDonations();await refreshLobby();connectWS();
-  setInterval(()=>{if(gameId)refreshGame();else if(view==='jogar'&&profile)refreshLobby();},3000);
+  setInterval(()=>{if(gameId)refreshGame();else if(view==='jogar'&&profile)refreshLobby();else if(view==='chat'&&profile)refreshChat();},3000);
   // A cada 500ms só o relógio é atualizado (texto). O tabuleiro não é
   // recriado: ele só redesenha quando chega um lance novo.
   setInterval(()=>{if((gameId||botGameId)&&game)tickClocks();},500);

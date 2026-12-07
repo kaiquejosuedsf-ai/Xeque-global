@@ -69,10 +69,11 @@ function restoreFounder(p) {
 // Na primeira vez com Postgres vazio, importa o data.json local, se existir.
 const DATABASE_URL = process.env.DATABASE_URL || "";
 const IS_MAIN = process.argv[1] === fileURLToPath(import.meta.url);
-let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], botGames: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1, nextBotGameId: 1 };
+let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], botGames: [], chatMessages: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1, nextBotGameId: 1, nextChatMessageId: 1 };
 function normalizeDb() {
-  for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames"]) if (!Array.isArray(db[k])) db[k] = [];
+  for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames","chatMessages"]) if (!Array.isArray(db[k])) db[k] = [];
   if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
+  if (!Number.isInteger(db.nextChatMessageId)) db.nextChatMessageId = db.chatMessages.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
 }
 try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
 normalizeDb();
@@ -1145,6 +1146,25 @@ function touchPresenceFrom({ q = {}, body = {}, headers = {} }) {
   if (gid.length >= 8) touchPresence(null, gid);
 }
 
+// ---------- chat global ----------
+// Conversa de todos os jogadores logados: as últimas 100 mensagens
+// ficam gravadas (via save(), no Postgres quando ligado) e aparecem
+// para quem entra. Só jogador logado escreve; sem mensagens vazias;
+// no máximo 500 caracteres; anti-spam de 1 mensagem a cada 2 segundos
+// por jogador. O tempo real chega por WebSocket (broadcastChat).
+const CHAT_MAX_LEN = 500;
+const CHAT_RATE_LIMIT_MS = 2000;
+const CHAT_KEEP = 100;
+const lastChatAt = new Map(); // playerId -> ms da última mensagem
+export function chatRateOk(lastMs, now = Date.now()) { return now - lastMs >= CHAT_RATE_LIMIT_MS; }
+export function pruneChatMessages(list) { return list.slice(-CHAT_KEEP); }
+function pubChatMessage(m) {
+  const p = playerById(m.playerId);
+  const title = p ? titleFor(p.rating, p.name, p.founder) : null;
+  return { id: m.id, playerId: m.playerId, name: p?.name ?? "?", rating: p?.rating ?? 1200, title: title ? title.label : null, text: m.text, createdAt: new Date(m.createdAt).toISOString() };
+}
+function chatMessages() { return db.chatMessages.slice(-CHAT_KEEP).map(pubChatMessage); }
+
 const routes = {
   "GET /api/health": () => { const online = onlineCounts(); return { ok: true, app: "Xeque Global", players: db.players.length, games: db.games.length, queue: db.queue.length, tournaments: db.tournaments.length, storage: storageMode(), online: online.players, onlineGuests: online.guests }; },
   "GET /api/donations": () => ({ pixKey: DONATION_PIX_KEY, amounts: DONATION_AMOUNTS, note: "Doação voluntária — não dá nenhuma vantagem no jogo. Ajuda a melhorar o Xeque Global." }),
@@ -1370,6 +1390,30 @@ const routes = {
     if (c.fromId !== me.id) err("Só quem desafiou pode cancelar.", 403);
     c.status = "cancelled"; save();
     return { ok: true };
+  },
+
+  // --- Chat global: conversar e jogar juntos ---
+  // Só jogador logado lê e escreve. A mensagem mostra nome, Elo e
+  // título de quem escreveu; o botão Desafiar no cliente usa o nome.
+  "GET /api/chat": ({ body, headers }) => {
+    requireAuth({ body, headers });
+    return { messages: chatMessages() };
+  },
+  "POST /api/chat": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const text = String(body.text ?? "").trim();
+    if (!text) err("Escreva uma mensagem.");
+    if (text.length > CHAT_MAX_LEN) err("A mensagem pode ter no máximo 500 caracteres.");
+    const now = Date.now();
+    const last = lastChatAt.get(me.id) || 0;
+    if (!chatRateOk(last, now)) err("Espere um pouco antes de enviar outra mensagem.", 429);
+    lastChatAt.set(me.id, now);
+    const m = { id: db.nextChatMessageId++, playerId: me.id, text, createdAt: now };
+    db.chatMessages.push(m);
+    db.chatMessages = pruneChatMessages(db.chatMessages);
+    save();
+    broadcastChat();
+    return { message: pubChatMessage(m) };
   },
 
   // --- Jogar contra o computador (treino, sem Elo) ---
@@ -1835,7 +1879,15 @@ function broadcastGame(game) {
   const payload = JSON.stringify({ type: "game", gameId: game.id });
   for (const ws of set) if (ws.readyState === 1) ws.send(payload);
 }
+// Chat global: todos os ws ligados recebem o aviso de mensagem nova e
+// recarregam o chat (o cliente decide se está na aba do chat).
+const chatClients = new Set();
+function broadcastChat() {
+  const payload = JSON.stringify({ type: "chat" });
+  for (const ws of chatClients) if (ws.readyState === 1) ws.send(payload);
+}
 wss.on("connection", (ws) => {
+  chatClients.add(ws);
   ws.on("message", (raw) => {
     try {
       const msg = JSON.parse(String(raw));
@@ -1850,7 +1902,7 @@ wss.on("connection", (ws) => {
       }
     } catch {}
   });
-  ws.on("close", () => { if (ws._gameId && gameClients.has(ws._gameId)) gameClients.get(ws._gameId).delete(ws); });
+  ws.on("close", () => { chatClients.delete(ws); if (ws._gameId && gameClients.has(ws._gameId)) gameClients.get(ws._gameId).delete(ws); });
 });
 // Só escuta a porta quando o arquivo é o programa principal; ao importar
 // as funções de Elo nos testes, o servidor não sobe junto.

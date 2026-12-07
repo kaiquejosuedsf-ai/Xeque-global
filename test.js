@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages } from "./server.js";
 import { Chess } from "chess.js";
 import fs from "node:fs";
 import WebSocket from "ws";
@@ -231,6 +231,49 @@ try {
   check("partidas recentes mostram o delta do empate (desafiante é brancas)", recentDraw?.myColor === "w" && recentDraw?.delta === drawRes.game.whiteDelta, `delta=${recentDraw?.delta}`);
   const dDraw1 = diskPlayer(u1), dDraw2 = diskPlayer(u2), dgDraw = diskGame(acc.gameId);
   check("ranking salvo: após o empate, o disco tem 1 empate para os dois e o delta na partida", dDraw1?.draws === 1 && dDraw2?.draws === 1 && dgDraw?.status === "finished" && dgDraw?.result === "1/2-1/2" && dgDraw?.whiteDelta === drawRes.game.whiteDelta && dgDraw?.blackDelta === drawRes.game.blackDelta, `empates=${dDraw1?.draws}/${dDraw2?.draws} delta=${dgDraw?.whiteDelta}/${dgDraw?.blackDelta}`);
+
+  // Chat global: conversar e jogar juntos.
+  check("chat: anti-spam é 1 mensagem a cada 2 segundos (função pura)", chatRateOk(0, 1999) === false && chatRateOk(0, 2000) === true && chatRateOk(1000, 3000) === true);
+  check("chat: guardar só as últimas 100 mensagens (função pura)", pruneChatMessages(Array.from({ length: 105 }, (_, i) => ({ id: i + 1 }))).length === 100);
+  const chatEmpty = await api("/api/chat", { token: t1 });
+  check("chat: GET /api/chat devolve a lista de mensagens", Array.isArray(chatEmpty.messages));
+  const chatNoAuth = await api("/api/chat").then(() => false).catch(() => true);
+  check("chat: sem login não lê o chat", chatNoAuth);
+  const chatPostNoAuth = await post("/api/chat", { text: "olá" }).then(() => false).catch(() => true);
+  check("chat: sem login não escreve no chat", chatPostNoAuth);
+  const chatEmptyMsg = await post("/api/chat", { text: "   " }, t1).then(() => false).catch(() => true);
+  check("chat: mensagem vazia é recusada", chatEmptyMsg);
+  const chatLong = await post("/api/chat", { text: "x".repeat(501) }, t1).then(() => false).catch(() => true);
+  check("chat: mensagem com mais de 500 caracteres é recusada", chatLong);
+  const chatSent = await post("/api/chat", { text: "Olá, pessoal! Alguém para um Blitz 3+0?" }, t1);
+  check("chat: jogador logado envia mensagem (com nome, Elo e hora)", !!chatSent.message?.id && chatSent.message?.name === u1 && typeof chatSent.message?.rating === "number" && !!chatSent.message?.createdAt, `nome=${chatSent.message?.name}`);
+  const chatSpam = await post("/api/chat", { text: "de novo logo" }, t1).then(() => false).catch((e) => /Espere/.test(e.message));
+  check("chat: segunda mensagem logo a seguir é barrada pelo anti-spam", chatSpam);
+  await new Promise((r) => setTimeout(r, 2100));
+  const chatSent2 = await post("/api/chat", { text: "Agora posso falar de novo." }, t1);
+  check("chat: depois de 2 segundos pode enviar de novo", !!chatSent2.message?.id);
+  const chatList = await api("/api/chat", { token: t2 });
+  check("chat: outro jogador lê as mensagens (últimas 100)", chatList.messages.some((m) => m.text.includes("Blitz")) && chatList.messages.length <= 100, `mensagens=${chatList.messages.length}`);
+  check("chat: a mensagem guardada no disco sobrevive a reinício (data.json)", (savedState().chatMessages || []).some((m) => m.text.includes("Blitz")));
+  // WebSocket: quem está ligado recebe a mensagem nova em tempo real.
+  const chatWs = await openWs(t2);
+  const chatWsMsg = new Promise((resolve) => { chatWs.on("message", (raw) => { try { const m = JSON.parse(String(raw)); if (m.type === "chat") resolve(true); } catch {} }); setTimeout(() => resolve(false), 5000); });
+  await new Promise((r) => setTimeout(r, 2100));
+  await post("/api/chat", { text: "Mensagem ao vivo pelo WebSocket!" }, t1);
+  check("chat: WebSocket avisa quem está ligado quando chega mensagem nova", await chatWsMsg);
+  chatWs.close();
+  // Desafiar a partir do chat: a mensagem traz o nome e o Elo de quem
+  // escreveu, e o desafio direto por esse nome funciona.
+  await post("/api/chat", { text: "Opa! Topo um Blitz 3+0." }, t2);
+  const chatList2 = await api("/api/chat", { token: t1 });
+  const chatMsgFrom = chatList2.messages.find((m) => m.name === u2);
+  check("chat: a mensagem mostra quem escreveu (nome e Elo)", !!chatMsgFrom && typeof chatMsgFrom.rating === "number", `de=${chatMsgFrom?.name}`);
+  const chFromChat = await post("/api/challenge", { username: chatMsgFrom.name, timeControl: "3+0", variant: "padrao" }, t1);
+  check("chat: dá para desafiar o jogador da mensagem (desafio direto pelo nome)", !!chFromChat.challenge?.id && chFromChat.challenge.toName === u2);
+  await post("/api/challenge/cancel", { challengeId: chFromChat.challenge.id }, t1);
+  // A página tem a aba do chat global.
+  const chatHome = await fetch(BASE + "/").then((r) => r.text());
+  check("chat: a página tem a aba 💬 Chat global com campo e botão de enviar", chatHome.includes("💬 Chat global") && chatHome.includes('id="chatInput"') && chatHome.includes('id="chatSend"') && chatHome.includes("data-chat-challenge"));
 
   // Xeque-mate (mate do louco) numa partida de desafio: o fim por mate
   // também grava logo o ranking no disco.
