@@ -2,7 +2,16 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 355/355 testes passaram
+## Resultado: 395/395 testes passaram
+
+## Lote B (2026-12-07) — Puzzle Rush/Streak + 20 problemas novos, Treino de Coordenadas, Treino de Finais
+
+- 20 problemas novos originais no acervo (agora 32): 5 mates em 1, 5 mates em 2, 3 garfos, 2 espetos, 2 cravadas e 3 sacrifícios. Cada posição foi criada para o site e verificada com chess.js antes de entrar (lance legal, mate no fim quando o objetivo é mate, captura de material quando é tática, rei preto sem xeque na posição inicial). A verificação vive no servidor (`validatePuzzleSolution`) e os testes correm-na sobre os 32 problemas. Correção encontrada pela verificação: o problema antigo "Espeto de torre" tinha o rei preto em xeque na posição inicial (a torre em e1 atacava o rei em e6 pela coluna) — a torre passou para a5 (mesmo espeto: Te5+, Rd6, Txe8; a dica passou a dizer "Torre de a5 para e5").
+- Puzzle Rush (⚡): 3 minutos, o máximo de problemas que conseguir; 3 erros e acaba. Cada acerto vale 10 pontos + 2 por cada acerto seguido antes dele (bónus por sequência). Sessão no servidor (`POST /api/training/session/start`, `GET /api/training/session`, `POST /api/training/session/move`), com relógio, erros, sequência e pontos; o recorde (problemas e pontos) fica guardado no jogador (`bestRush`, visível no Treino e no Perfil). Testes: pontos (10/12/18), sessão de 3 min com os 32 problemas embaralhados, resolver vale 10, erro conta 1 e quebra a sequência, 2º acerto seguido vale 12 (total 32 com 3 resolvidos), 3 erros acabam a sessão, recorde guardado (3 problemas, 32 pontos), Rush sem login recusado.
+- Puzzle Streak (🔥): sem relógio, acaba ao primeiro erro; a dificuldade sobe com os acertos (fácil com 0–2, médio com 3–5, difícil a partir de 6). A mesma sessão do Rush, com o recorde (`bestStreak`) atualizado a cada acerto. Testes: dificuldade por nº de acertos, sessão sem relógio a começar fácil, 1º erro acaba logo, 3 acertos seguidos sobem a dificuldade para médio, recorde guardado (3).
+- Treino de coordenadas (🎯): nova aba no Treino — o site diz uma casa (ex.: e4) e o jogador clica nela no tabuleiro contra o tempo (30 ou 60 segundos), com as coordenadas marcadas em todas as casas durante o treino; acerto +10 pontos, erro −5 (mínimo 0). O jogo corre no aparelho; no fim o recorde vai para o servidor (`POST /api/training/coordinates/score`), que recalcula a pontuação — um valor inventado pelo cliente é ignorado. Testes: fórmula (5 acertos e 1 erro = 45; 0 e 3 = 0), duração inválida recusada, recorde guardado, pontuação inventada (999) ignorada, sem login não guarda.
+- Treino de finais (♔): nova aba no Treino — dar xeque-mate com rei+torre vs rei ou rei+dama vs rei contra o computador (Stockfish fácil/médio como adversário), sempre de brancas; contador de lances (50) e botão 💡 Dica (melhor lance do Stockfish) na partida. O treino acaba no mate ou aos 50 lances do jogador (empate pela regra dos 50 lances). Endpoints `POST /api/endgame/new`, `POST /api/endgame/move`, `GET /api/endgame/hint`, por cima do jogo contra o computador (lances legais, desistência). Detalhe encontrado: a primeira posição de rei+torre (Re6/Th1 vs Re8) dava mate em 1 (Th8#) — passou a Rf6/Ta1 vs Rh8, sem mate em 1. Testes: posição inicial e 50 lances, dica é um lance legal, Ta6 conta 1 lance e o computador responde, tipo inválido volta à torre, desistir funciona, mate aos 50 lances empata e antes disso continua.
+- Cliente: novas abas no Treino (Problemas, Rush, Streak, Coordenadas, Finais, Aprender, Aberturas), cartão "Seus recordes de treino" e total do acervo com o tamanho real (32, não fixo em 12). Testes de página: abas, relógio do Rush, casas marcadas nas Coordenadas, contador de 50 lances e dica nos Finais.
 
 ## Lote A (2026-12-06/07) — análise Stockfish, ratings por ritmo, partidas casuais, 3-Check e Rei do Centro
 
@@ -31,7 +40,7 @@ Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 - Lance otimista e jogabilidade rápida: o lance aparece no tabuleiro na hora (FEN local, com captura, en passant, roque e promoção; relógio ajustado com o incremento), sem esperar a volta do servidor; a leitura da partida não repõe o tabuleiro enquanto o lance viaja (pendingMove); se o servidor recusar, a próxima leitura repõe o estado certo. O computador já respondia na mesma resposta, sem atraso — o atraso percebido era a espera da resposta. O WebSocket volta a ligar se cair; a atualização continua sem redesenhar o tabuleiro a cada segundo nem perder a seleção (só o relógio, a cada 500ms, por texto).
 - Análise de partida: botão "Analisar partida" no fim de jogo e nas partidas recentes. Avaliação leve própria (material + tabelas de posição, 1 lance + capturas, sem motor externo), precisão (%) por jogador pela perda média de avaliação, classificação de cada lance (melhor lance, bom, imprecisão, erro, erro grave) e revisão lance a lance com barra de avaliação e FEN por posição. Testes: posição inicial 0, 1.e4 positivo, mate ±100000, mate do pastor (Nf6 erro grave, Qxf7# melhor lance, brancas 97% / pretas 0%) e mate do louco (g4 erro grave), análise via API de partida online e de jogo contra o computador.
 - Partidas importadas (migração): o PGN nunca é mostrado bruto — vira lances (SAN) + FEN após cada lance, e a aba Migrar mostra as partidas recentes com botão "▶ Rever partida" (tabuleiro + lista de lances, lance a lance). Testes: PGN do mate do pastor vira 7 lances + 8 FENs, e a API não devolve campo `pgn`.
-- Dica do Treino com origem e destino: GET /api/puzzle-hint devolve também `to`, e o cliente mostra "Dica: mova Torre de e1 para e5." (antes dizia só "mova Torre da casa e1"). Testes: espeto de torre (e1→e5), mate do pastor (h5→f7), garfo de cavalo (e6→c7).
+- Dica do Treino com origem e destino: GET /api/puzzle-hint devolve também `to`, e o cliente mostra "Dica: mova Torre de a5 para e5." (antes dizia só "mova Torre da casa e1"). Testes: espeto de torre (a5→e5), mate do pastor (h5→f7), garfo de cavalo (e6→c7).
 - Ranking salvo a cada partida: o fim da partida grava logo no disco
   (Elo com K da FIDE, vitórias/empates/derrotas e delta de Elo), não só
   na memória. A causa encontrada: o fim por tempo (bandeira) só era
@@ -58,7 +67,7 @@ Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 - Fila + matchmaking: 2 jogadores casam uma partida 5+0.
 - Lances e2-e4 e e7-e5 aceitos; lance ilegal recusado.
 - Desistência encerra a partida; Elo atualizado (vencedor 1216, perdedor 1184).
-- Treino: 5 problemas do dia + acervo de 12; Aprender a Jogar com 6 peças;
+- Treino: 5 problemas do dia + acervo de 32; Aprender a Jogar com 6 peças;
   Aberturas com 7 lições; dica de problema funciona.
 - Torneio Suíço criado e listado.
 - Ao Vivo: Mundial Gukesh 3½ x 5½ Sindarov, 9 partidas.

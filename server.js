@@ -60,6 +60,16 @@ export function ensureRatings(p) {
   }
   return p;
 }
+// Recordes de treino do Lote B (guardados por jogador): melhor Rush
+// (problemas e pontos), melhor Streak (sequência) e melhor Coordenadas
+// (pontos, com a duração). Contas antigas começam sem recorde (null/0).
+export function ensureTraining(p) {
+  if (!p) return p;
+  if (!p.bestRush || typeof p.bestRush !== "object") p.bestRush = null;
+  if (!Number.isInteger(p.bestStreak)) p.bestStreak = 0;
+  if (!p.bestCoordinates || typeof p.bestCoordinates !== "object") p.bestCoordinates = null;
+  return p;
+}
 export function categoryRating(p, tcKey) {
   const cat = categoryForTimeControl(tcKey);
   if (!cat) return null;
@@ -171,12 +181,13 @@ function restoreFounder(p) {
 // Na primeira vez com Postgres vazio, importa o data.json local, se existir.
 const DATABASE_URL = process.env.DATABASE_URL || "";
 const IS_MAIN = process.argv[1] === fileURLToPath(import.meta.url);
-let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], botGames: [], chatMessages: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1, nextBotGameId: 1, nextChatMessageId: 1 };
+let db = { players: [], queue: [], games: [], puzzleSolves: [], tournaments: [], recoveryCodes: [], sessions: {}, linkedAccounts: [], personalPuzzles: [], challenges: [], botGames: [], chatMessages: [], trainingSessions: [], nextPlayerId: 1, nextGameId: 1, nextQueueId: 1, nextTournamentId: 1, nextChallengeId: 1, nextBotGameId: 1, nextChatMessageId: 1, nextTrainingSessionId: 1 };
 function normalizeDb() {
-  for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames","chatMessages"]) if (!Array.isArray(db[k])) db[k] = [];
+  for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames","chatMessages","trainingSessions"]) if (!Array.isArray(db[k])) db[k] = [];
   if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
   if (!Number.isInteger(db.nextChatMessageId)) db.nextChatMessageId = db.chatMessages.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
-  for (const p of db.players || []) ensureRatings(p);
+  if (!Number.isInteger(db.nextTrainingSessionId)) db.nextTrainingSessionId = db.trainingSessions.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
+  for (const p of db.players || []) { ensureRatings(p); ensureTraining(p); }
 }
 try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
 normalizeDb();
@@ -492,10 +503,10 @@ function toGameState(gameIn, me) {
     createdAt: new Date(game.createdAt).toISOString(),
   };
 }
-const pubPlayer = (p) => { ensureRatings(p); return { id: p.id, name: p.name, country: p.country, rating: p.rating, ratings: { ...p.ratings }, ratingGames: { ...p.ratingGames }, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name, p.founder) }; };
+const pubPlayer = (p) => { ensureRatings(p); ensureTraining(p); return { id: p.id, name: p.name, country: p.country, rating: p.rating, ratings: { ...p.ratings }, ratingGames: { ...p.ratingGames }, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name, p.founder), bestRush: p.bestRush ? { ...p.bestRush } : null, bestStreak: p.bestStreak, bestCoordinates: p.bestCoordinates ? { ...p.bestCoordinates } : null }; };
 
 // ---------- Treino ----------
-const PUZZLES = [
+export const PUZZLES = [
   { id: "mate-corredor", title: "Mate do corredor", theme: "Xeque-mate", difficulty: "facil", fen: "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", goal: "Mate em 1", solution: ["Rd8#"] },
   { id: "mate-pastor", title: "Mate do pastor", theme: "Xeque-mate", difficulty: "facil", fen: "r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 3", goal: "Mate em 1", solution: ["Qxf7#"] },
   { id: "mate-beijo", title: "Beijo da morte", theme: "Xeque-mate", difficulty: "facil", fen: "7k/6pp/8/6N1/8/3Q4/8/6K1 w - - 0 1", goal: "Mate em 1", solution: ["Qxh7#"] },
@@ -503,11 +514,41 @@ const PUZZLES = [
   { id: "mate-afogado", title: "Mate afogado de Philidor", theme: "Xeque-mate", difficulty: "medio", fen: "r6k/6pp/7N/8/8/1Q6/8/6K1 w - - 0 1", goal: "Mate em 2", solution: ["Qg8+", "Rxg8", "Nf7#"] },
   { id: "mate-opera", title: "Mate da Ópera", theme: "Xeque-mate", difficulty: "medio", fen: "4k3/p4ppp/2n5/6B1/8/1Q6/8/3R2K1 w - - 0 1", goal: "Mate em 2", solution: ["Qb8+", "Nxb8", "Rd8#"] },
   { id: "desvio-dama", title: "Desvio da dama", theme: "Desvio", difficulty: "medio", fen: "r2q2k1/5ppp/8/8/8/8/3Q4/3R2K1 w - - 0 1", goal: "Mate em 2", solution: ["Qxd8+", "Rxd8", "Rxd8#"] },
-  { id: "espeto-torre", title: "Espeto de torre", theme: "Espeto", difficulty: "medio", fen: "4q3/8/4k3/8/3P4/8/8/4R1K1 w - - 0 1", goal: "Ganhe a dama", solution: ["Re5+", "Kd6", "Rxe8"] },
+  { id: "espeto-torre", title: "Espeto de torre", theme: "Espeto", difficulty: "medio", fen: "4q3/8/4k3/R7/3P4/8/8/4K3 w - - 0 1", goal: "Ganhe a dama", solution: ["Re5+", "Kd6", "Rxe8"] },
   { id: "cravada-bisbo", title: "Cravada fatal", theme: "Cravada", difficulty: "medio", fen: "3qk3/5ppp/5n2/6B1/4P3/8/8/4K3 w - - 0 1", goal: "Ganhe a dama", solution: ["e5", "Nd7", "Bxd8"] },
   { id: "mate-arabe", title: "Mate árabe", theme: "Xeque-mate", difficulty: "medio", fen: "7k/6p1/5N2/8/8/8/R7/6K1 w - - 0 1", goal: "Mate em 1", solution: ["Ra8#"] },
   { id: "mate-legal", title: "Mate de Légal", theme: "Xeque-mate", difficulty: "dificil", fen: "r1bqkb1r/ppp2ppp/2np4/4p2b/2B1P3/2N2N1P/PPPP1PP1/R1BQK2R w KQkq - 0 6", goal: "Mate em 3", solution: ["Nxe5", "Bxd1", "Bxf7+", "Ke7", "Nd5#"] },
   { id: "mate-dama-rei", title: "Dama e rei contra rei", theme: "Final", difficulty: "dificil", fen: "7k/8/5K2/8/8/8/8/3Q4 w - - 0 1", goal: "Mate em 2", solution: ["Qg1", "Kh7", "Qg7#"] },
+  // Lote B (2026-12-07): 20 problemas ORIGINAIS, criados para o site e
+  // verificados um a um com chess.js antes de entrar no acervo (lance
+  // legal, mate no fim quando o objetivo é mate, captura de material
+  // quando é tática, rei adversário sem xeque na posição inicial).
+  // Mate em 1
+  { id: "mate-dama-d8", title: "Mate da dama no fundo", theme: "Xeque-mate", difficulty: "facil", fen: "6k1/5ppp/8/8/8/8/8/3QR1K1 w - - 0 1", goal: "Mate em 1", solution: ["Qd8#"] },
+  { id: "mate-torre-a8", title: "Mate da torre no canto", theme: "Xeque-mate", difficulty: "facil", fen: "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", goal: "Mate em 1", solution: ["Ra8#"] },
+  { id: "mate-dama-e8", title: "Mate da dama na oitava", theme: "Xeque-mate", difficulty: "facil", fen: "6k1/5ppp/8/8/8/8/8/4QR1K w - - 0 1", goal: "Mate em 1", solution: ["Qe8#"] },
+  { id: "mate-cavalo-f6", title: "Mate do cavalo no flanco", theme: "Xeque-mate", difficulty: "medio", fen: "6k1/5p1p/6NB/8/6N1/B7/8/6K1 w - - 0 1", goal: "Mate em 1", solution: ["Nf6#"] },
+  { id: "mate-bispo-f7", title: "Mate do bispo em f7", theme: "Xeque-mate", difficulty: "medio", fen: "6k1/5ppp/4B1N1/3Q4/8/8/8/6K1 w - - 0 1", goal: "Mate em 1", solution: ["Bxf7#"] },
+  // Mate em 2
+  { id: "mate-dama-b6", title: "Mate da dama em a7", theme: "Xeque-mate", difficulty: "medio", fen: "1k6/pp6/8/8/8/8/8/RQR3K1 w - - 0 1", goal: "Mate em 2", solution: ["Qb6", "Ka8", "Qxa7#"] },
+  { id: "mate-dama-h6", title: "A dama ameaça o mate", theme: "Xeque-mate", difficulty: "medio", fen: "6k1/5ppp/8/5N1Q/8/8/8/6KR w - - 0 1", goal: "Mate em 2", solution: ["Qh6", "Kh8", "Qxg7#"] },
+  { id: "mate-torre-a8-2", title: "Sacrifício da torre no canto", theme: "Xeque-mate", difficulty: "medio", fen: "6rk/5ppp/8/8/8/8/8/R5KQ w - - 0 1", goal: "Mate em 2", solution: ["Ra8", "Rxa8", "Qxa8#"] },
+  { id: "mate-dama-a6", title: "Mate da dama no flanco da dama", theme: "Xeque-mate", difficulty: "medio", fen: "2k5/pp6/8/8/8/8/8/QR1R2K1 w - - 0 1", goal: "Mate em 2", solution: ["Qa6", "Kb8", "Qxb7#"] },
+  { id: "mate-promocao-b8", title: "Promoção e mate", theme: "Xeque-mate", difficulty: "dificil", fen: "r2k4/1P6/2PB4/8/8/8/8/1R4K1 w - - 0 1", goal: "Mate em 2", solution: ["b8=Q+", "Rxb8", "Rxb8#"] },
+  // Garfos
+  { id: "garfo-cavalo-d6", title: "Garfo de cavalo no rei e na torre", theme: "Garfo", difficulty: "facil", fen: "4k3/5r2/8/1N6/8/8/8/4K3 w - - 0 1", goal: "Ganhe a torre", solution: ["Nd6+", "Kd8", "Nxf7+"] },
+  { id: "garfo-peao-e5", title: "Garfo de peão no rei e na torre", theme: "Garfo", difficulty: "facil", fen: "8/8/3k1r2/8/4P3/8/8/4K3 w - - 0 1", goal: "Ganhe a torre", solution: ["e5+", "Ke6", "exf6"] },
+  { id: "garfo-cavalo-dama", title: "Garfo de cavalo no rei e na dama", theme: "Garfo", difficulty: "medio", fen: "2q1k3/8/8/1N6/8/8/8/4K3 w - - 0 1", goal: "Ganhe a dama", solution: ["Nd6+", "Kd8", "Nxc8"] },
+  // Espetos
+  { id: "espeto-torre-a6", title: "Espeto de torre no rei e na dama", theme: "Espeto", difficulty: "medio", fen: "8/8/4k2q/8/8/8/8/R3K3 w - - 0 1", goal: "Ganhe a dama", solution: ["Ra6+", "Kd7", "Rxh6"] },
+  { id: "espeto-bispo-b3", title: "Espeto de bispo no rei e na dama", theme: "Espeto", difficulty: "medio", fen: "6q1/8/4k3/8/8/8/2B5/4K3 w - - 0 1", goal: "Ganhe a dama", solution: ["Bb3+", "Kd7", "Bxg8"] },
+  // Cravadas
+  { id: "cravada-cavalo-c6", title: "Cravada no cavalo", theme: "Cravada", difficulty: "medio", fen: "4k3/7p/2n5/1B6/3P4/8/8/4K3 w - - 0 1", goal: "Ganhe o cavalo", solution: ["d5", "h6", "dxc6"] },
+  { id: "cravada-bispo-a6", title: "Cravada no bispo", theme: "Cravada", difficulty: "medio", fen: "k7/7p/b7/8/1P6/8/8/R3K3 w - - 0 1", goal: "Ganhe o bispo", solution: ["b5", "h6", "bxa6"] },
+  // Sacrifícios
+  { id: "sac-bisbo-f7", title: "Sacrifício do bispo em f7", theme: "Sacrifício", difficulty: "dificil", fen: "4k3/3q1p2/8/8/2B5/5N2/8/4K3 w - - 0 1", goal: "Ganhe a dama", solution: ["Bxf7+", "Kxf7", "Ne5+", "Ke8", "Nxd7"] },
+  { id: "sac-torre-e8", title: "Sacrifício da torre em e8", theme: "Sacrifício", difficulty: "dificil", fen: "4q1k1/7p/8/5NB1/3N4/8/8/3QR1K1 w - - 0 1", goal: "Mate em 2", solution: ["Rxe8+", "Kf7", "Qh5#"] },
+  { id: "sac-torre-a8", title: "Sacrifício da torre em a8", theme: "Sacrifício", difficulty: "dificil", fen: "q5k1/7p/3P4/5NB1/3N4/8/8/R2Q2K1 w - - 0 1", goal: "Mate em 2", solution: ["Rxa8+", "Kf7", "Qh5#"] },
 ];
 const DAILY_PUZZLE_COUNT = 5;
 // Problema do dia do Lichess (só a API oficial e pública, sem login):
@@ -577,7 +618,152 @@ function trainingState(me, lichessPuzzle = null) {
   const localDaily = dailyIds.map(puzzleById).filter(Boolean).map((p) => puzzleInfo(p, solvedIds, solvedTodayIds));
   const daily = lichessPuzzle ? [puzzleInfo(lichessPuzzle, solvedIds, solvedTodayIds), ...localDaily] : localDaily;
   const personal = me ? db.personalPuzzles.filter((p) => p.playerId === me.id) : [];
-  return { dateKey, daily, catalog: PUZZLES.map((p) => puzzleInfo(p, solvedIds, solvedTodayIds)), solvedTodayCount: daily.filter((p) => p.solvedToday).length, totalSolved: solvedIds.size, personal };
+  if (me) ensureTraining(me);
+  return { dateKey, daily, catalog: PUZZLES.map((p) => puzzleInfo(p, solvedIds, solvedTodayIds)), solvedTodayCount: daily.filter((p) => p.solvedToday).length, totalSolved: solvedIds.size, personal, bestRush: me?.bestRush ? { ...me.bestRush } : null, bestStreak: me?.bestStreak ?? 0, bestCoordinates: me?.bestCoordinates ? { ...me.bestCoordinates } : null };
+}
+// ---------- Lote B: validação de problemas + Rush/Streak/Coordenadas/Finais ----------
+// Verifica UM problema do acervo com chess.js (a mesma verificação que
+// os 20 problemas novos passaram antes de entrar): FEN válido, vez das
+// brancas, rei preto sem xeque no início, cada lance da solução legal
+// (com o SAN exato do chess.js), mate no fim quando o objetivo é mate
+// e captura de material quando é tática (garfo, espeto, cravada ou
+// sacrifício). Devolve { ok, errors[] } — os testes correm isto sobre
+// todo o acervo (12 antigos + 20 novos).
+export function validatePuzzleSolution(p) {
+  const errors = [];
+  let chess;
+  try { chess = new Chess(p.fen); } catch { return { ok: false, errors: ["FEN inválido"] }; }
+  if (chess.turn() !== "w") errors.push("não é a vez das brancas");
+  const kingSq = (() => { for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) { const s = chess.board()[r][c]; if (s && s.type === "k" && s.color === "b") return "abcdefgh"[c] + (8 - r); } return null; })();
+  if (kingSq && chess.attackers(kingSq, "w").length) errors.push(`rei preto já em xeque em ${kingSq}`);
+  if (chess.isCheckmate() || chess.isStalemate()) errors.push("posição inicial já terminada");
+  const materialBlack = (ch) => { const v = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 }; let s = 0; for (const row of ch.board()) for (const sq of row) if (sq && sq.color === "b") s += v[sq.type]; return s; };
+  const beforeMaterial = materialBlack(chess);
+  try {
+    for (const san of p.solution) {
+      const mv = chess.move(san);
+      if (mv.san !== san) errors.push(`SAN difere: esperado ${san}, chess.js diz ${mv.san}`);
+    }
+  } catch { errors.push("lance ilegal na solução"); }
+  if (!errors.length) {
+    if (p.goal.startsWith("Mate") && !chess.isCheckmate()) errors.push("o objetivo é mate mas a posição final não é mate");
+    if (!p.goal.startsWith("Mate") && chess.isCheckmate()) errors.push("o objetivo não é mate mas a solução dá mate");
+    if (p.goal === "Mate em 2") {
+      const c2 = new Chess(p.fen); c2.move(p.solution[0]);
+      if (c2.isCheckmate()) errors.push("o lance-chave já dá mate em 1 (não é mate em 2)");
+    }
+    if (["Garfo", "Espeto", "Cravada", "Sacrifício"].includes(p.theme) && materialBlack(chess) >= beforeMaterial) errors.push("a solução não captura material preto");
+  }
+  return { ok: errors.length === 0, errors };
+}
+// Um lance num problema (catálogo, Rush ou Streak): valida o lance do
+// jogador contra a solução e devolve o que o cliente precisa para
+// avançar (ou o erro, sem mudar nada). Antes cada rota fazia isto à
+// sua maneira; agora /api/puzzle-move e a sessão de treino usam o mesmo
+// código, por isso o comportamento é igual nos dois modos.
+export function playPuzzleMove(puzzle, moveIndex, from, to, promotion = "q") {
+  const chess = new Chess(puzzle.fen);
+  for (let i = 0; i < moveIndex; i++) chess.move(puzzle.solution[i]);
+  const beforeFen = chess.fen();
+  let played;
+  try { played = chess.move({ from, to, promotion: promotion || "q" }); }
+  catch { return { correct: false, solved: false, fen: beforeFen, opponentSan: null, playedSan: null, nextMoveIndex: moveIndex }; }
+  if (played.san !== puzzle.solution[moveIndex]) return { correct: false, solved: false, fen: beforeFen, opponentSan: null, playedSan: played.san, nextMoveIndex: moveIndex };
+  const opponentSan = puzzle.solution[moveIndex + 1] ?? null;
+  if (opponentSan) chess.move(opponentSan);
+  return { correct: true, solved: opponentSan == null, fen: chess.fen(), opponentSan, playedSan: played.san, nextMoveIndex: moveIndex + (opponentSan ? 2 : 1) };
+}
+// Puzzle Rush: 3 minutos, o máximo de problemas que conseguir; 3 erros
+// e acaba. Cada problema resolvido vale 10 pontos + 2 por cada acerto
+// seguido antes dele (bónus por sequência de acertos).
+export const RUSH_DURATION_MS = 3 * 60 * 1000;
+export const RUSH_MAX_MISTAKES = 3;
+export function rushPointsForSolve(streakBefore) { return 10 + 2 * Math.max(0, streakBefore); }
+// Puzzle Streak: sem relógio, acaba ao primeiro erro; a dificuldade
+// sobe com os acertos (fácil até 2, médio de 3 a 5, difícil a partir de 6).
+export function streakDifficulty(solved) { return solved < 3 ? "facil" : solved < 6 ? "medio" : "dificil"; }
+// Coordenadas: 10 pontos por acerto, -5 por erro, sem descer abaixo de 0.
+export function coordinatesScore(correct, wrong) { return Math.max(0, 10 * Math.max(0, correct) - 5 * Math.max(0, wrong)); }
+export const COORDINATES_DURATIONS = [30, 60];
+// Finais: rei+torre vs rei e rei+dama vs rei, sempre com o jogador de
+// brancas a dar o mate contra o motor. O treino acaba no mate ou aos 50
+// lances do jogador (regra dos 50 lances).
+export const ENDGAME_TYPES = {
+  rook: { label: "Rei + torre vs rei", fen: "7k/8/5K2/8/8/8/8/R7 w - - 0 1" },
+  queen: { label: "Rei + dama vs rei", fen: "4k3/8/4K3/8/8/8/8/3Q4 w - - 0 1" },
+};
+export const ENDGAME_MAX_MOVES = 50;
+export function endgameStatusAfterMove({ isMate, playerMoves }) {
+  if (isMate) return "checkmate";
+  if (playerMoves >= ENDGAME_MAX_MOVES) return "fifty";
+  return null;
+}
+function shuffledPuzzleIds() {
+  const ids = PUZZLES.map((p) => p.id);
+  for (let i = ids.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [ids[i], ids[j]] = [ids[j], ids[i]]; }
+  return ids;
+}
+function pickStreakPuzzle(session) {
+  const diff = streakDifficulty(session.solved);
+  let cands = PUZZLES.filter((p) => p.difficulty === diff && !session.usedIds.includes(p.id));
+  if (!cands.length) cands = PUZZLES.filter((p) => p.difficulty === diff);
+  return cands[Math.floor(Math.random() * cands.length)];
+}
+export function createTrainingSession(playerId, kind) {
+  const now = Date.now();
+  const s = { id: db.nextTrainingSessionId++, playerId, kind, status: "active", endReason: null, solved: 0, mistakes: 0, streak: 0, bestStreak: 0, score: 0, moveIndex: 0, usedIds: [], order: [], index: 0, currentPuzzleId: null, startedAt: now, expiresAt: kind === "rush" ? now + RUSH_DURATION_MS : null, createdAt: now, updatedAt: now };
+  if (kind === "rush") { s.order = shuffledPuzzleIds(); s.currentPuzzleId = s.order[0]; }
+  else { const first = pickStreakPuzzle(s); s.currentPuzzleId = first.id; }
+  s.usedIds = [s.currentPuzzleId];
+  return s;
+}
+function advanceSessionPuzzle(session) {
+  if (session.kind === "rush") {
+    session.index++;
+    session.currentPuzzleId = session.order[session.index % session.order.length];
+  } else {
+    session.currentPuzzleId = pickStreakPuzzle(session).id;
+  }
+  session.usedIds.push(session.currentPuzzleId);
+  session.moveIndex = 0;
+}
+// Fecha a sessão e, quando conta (fim por tempo, erros ou fim da
+// sequência — não quando é abandonada a meio), guarda o recorde do
+// jogador: melhor Rush (mais problemas; em empate, mais pontos) e
+// melhor Streak (maior sequência).
+export function finishTrainingSession(session, reason, player, updateBests = true) {
+  session.status = "finished"; session.endReason = reason; session.updatedAt = Date.now();
+  if (updateBests && player) {
+    ensureTraining(player);
+    if (session.kind === "rush") {
+      if (!player.bestRush || session.solved > player.bestRush.solved || (session.solved === player.bestRush.solved && session.score > player.bestRush.score)) player.bestRush = { solved: session.solved, score: session.score };
+    } else if (session.kind === "streak") {
+      if (session.solved > player.bestStreak) player.bestStreak = session.solved;
+    }
+    player.updatedAt = Date.now();
+  }
+  return session;
+}
+export function trainingSessionPublic(session, player) {
+  const puzzle = puzzleById(session.currentPuzzleId);
+  return {
+    id: session.id, kind: session.kind, status: session.status, endReason: session.endReason,
+    solved: session.solved, mistakes: session.mistakes, streak: session.streak, bestStreak: session.bestStreak, score: session.score,
+    remainingMs: session.kind === "rush" && session.status === "active" ? Math.max(0, session.expiresAt - Date.now()) : null,
+    puzzle: puzzle ? puzzleInfo(puzzle, new Set(), new Set()) : null, moveIndex: session.moveIndex,
+    bestRush: player?.bestRush ? { ...player.bestRush } : null, bestStreak: player?.bestStreak ?? 0,
+  };
+}
+function pruneTrainingSessions() {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  db.trainingSessions = db.trainingSessions.filter((s) => s.status === "active" || s.updatedAt > cutoff).slice(-200);
+}
+function sessionTimeoutCheck(session, player) {
+  if (session.kind === "rush" && session.status === "active" && Date.now() > session.expiresAt) {
+    finishTrainingSession(session, "timeout", player);
+    save();
+  }
+  return session;
 }
 // Aprender a Jogar: movimento de cada peça (o cliente mostra no tabuleiro).
 const LEARN_PIECES = [
@@ -1221,6 +1407,7 @@ function toBotState(bg, me) {
     result: bg.result, endReason: bg.endReason, timeControl: bg.timeControl, variant: bg.variant || "padrao", variantRule: variantRuleText(bg.variant || "padrao"), checks: bg.checks || { white: 0, black: 0 }, casual: true,
     incrementMs: bg.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
     turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor: bg.playerColor, level: bg.level, levelLabel: BOT_LEVELS[bg.level]?.label || "Médio",
+    endgameType: bg.endgameType || null, endgameLabel: bg.endgameType ? ENDGAME_TYPES[bg.endgameType]?.label : null, endgameMoves: bg.endgameMoves ?? null, endgameMovesLeft: bg.endgameType ? Math.max(0, ENDGAME_MAX_MOVES - (bg.endgameMoves || 0)) : null, hintsUsed: bg.hintsUsed ?? 0,
     pockets: { white: [], black: [] }, drawOfferForMe: false, iOfferedDraw: false,
     rematchOfferForMe: false, rematchGameId: null, tournamentId: null,
     white: bg.playerColor === "w" ? human : bot,
@@ -2180,24 +2367,162 @@ const routes = {
     const moveIndex = Number(body.moveIndex || 0);
     if (moveIndex % 2 !== 0 || moveIndex >= puzzle.solution.length) err("Índice de lance inválido.");
     if (!/^[a-h][1-8]$/.test(body.from || "") || !/^[a-h][1-8]$/.test(body.to || "")) err("Casa inválida.");
-    const chess = new Chess(puzzle.fen);
-    for (let i = 0; i < moveIndex; i++) chess.move(puzzle.solution[i]);
-    const beforeFen = chess.fen();
-    let played;
-    try { played = chess.move({ from: body.from, to: body.to, promotion: body.promotion || "q" }); }
-    catch { return { correct: false, solved: false, fen: beforeFen, opponentSan: null, playedSan: null, nextMoveIndex: moveIndex }; }
-    if (played.san !== puzzle.solution[moveIndex]) return { correct: false, solved: false, fen: beforeFen, opponentSan: null, playedSan: played.san, nextMoveIndex: moveIndex };
-    const opponentSan = puzzle.solution[moveIndex + 1] ?? null;
-    if (opponentSan) chess.move(opponentSan);
-    const solved = opponentSan == null;
-    if (solved) {
+    const r = playPuzzleMove(puzzle, moveIndex, body.from, body.to, body.promotion || "q");
+    if (r.solved) {
       const me = authPlayer({ body, headers });
-      if (me && !db.puzzleSolves.some((r) => r.playerId === me.id && r.puzzleId === puzzle.id)) {
+      if (me && !db.puzzleSolves.some((x) => x.playerId === me.id && x.puzzleId === puzzle.id)) {
         db.puzzleSolves.push({ playerId: me.id, puzzleId: puzzle.id, solvedDate: todayKey(), createdAt: Date.now() });
         save();
       }
     }
-    return { correct: true, solved, fen: chess.fen(), opponentSan, playedSan: played.san, nextMoveIndex: moveIndex + (opponentSan ? 2 : 1) };
+    return r;
+  },
+  // --- Lote B: Puzzle Rush / Puzzle Streak (sessões com recorde) ---
+  // Precisa de conta (o recorde é guardado no jogador). Começar um modo
+  // novo abandona a sessão ativa desse modo (não conta para o recorde).
+  "POST /api/training/session/start": async ({ body, headers }) => {
+    const me = authPlayer({ body, headers });
+    if (!me) err("Faça login para jogar Puzzle Rush ou Streak — o recorde fica guardado na sua conta.", 401);
+    const kind = body.kind === "streak" ? "streak" : "rush";
+    for (const s of db.trainingSessions.filter((x) => x.playerId === me.id && x.kind === kind && x.status === "active")) finishTrainingSession(s, "abandoned", me, false);
+    pruneTrainingSessions();
+    const session = createTrainingSession(me.id, kind);
+    db.trainingSessions.push(session);
+    save();
+    return { session: trainingSessionPublic(session, me) };
+  },
+  "GET /api/training/session": ({ q, headers }) => {
+    const me = authPlayer({ q, headers });
+    const session = db.trainingSessions.find((x) => x.id === Number(q.id));
+    if (!session || !me || session.playerId !== me.id) err("Sessão de treino não encontrada.", 404);
+    sessionTimeoutCheck(session, me);
+    return { session: trainingSessionPublic(session, me) };
+  },
+  "POST /api/training/session/move": async ({ body, headers }) => {
+    const me = authPlayer({ body, headers });
+    const session = db.trainingSessions.find((x) => x.id === Number(body.sessionId));
+    if (!session || !me || session.playerId !== me.id) err("Sessão de treino não encontrada.", 404);
+    if (session.status !== "active") return { session: trainingSessionPublic(session, me) };
+    sessionTimeoutCheck(session, me);
+    if (session.status !== "active") return { session: trainingSessionPublic(session, me) };
+    const puzzle = puzzleById(session.currentPuzzleId);
+    if (!puzzle) err("Problema não encontrado.", 404);
+    if (!/^[a-h][1-8]$/.test(body.from || "") || !/^[a-h][1-8]$/.test(body.to || "")) err("Casa inválida.");
+    const r = playPuzzleMove(puzzle, session.moveIndex, body.from, body.to, body.promotion || "q");
+    if (!r.correct) {
+      // Erro: no Rush conta 1 erro (3 erros acabam) e quebra a sequência;
+      // no Streak o primeiro erro acaba logo o treino.
+      session.streak = 0;
+      if (session.kind === "rush") {
+        session.mistakes++;
+        if (session.mistakes >= RUSH_MAX_MISTAKES) finishTrainingSession(session, "mistakes", me);
+      } else {
+        finishTrainingSession(session, "first-mistake", me);
+      }
+      save();
+      return { ...r, session: trainingSessionPublic(session, me) };
+    }
+    session.moveIndex = r.nextMoveIndex;
+    if (r.solved) {
+      // Problema resolvido: conta no catálogo como resolvido, soma os
+      // pontos do Rush (com o bónus da sequência) e avança de problema.
+      const streakBefore = session.streak;
+      session.solved++;
+      session.streak++;
+      session.bestStreak = Math.max(session.bestStreak, session.streak);
+      if (session.kind === "rush") session.score += rushPointsForSolve(streakBefore);
+      if (!db.puzzleSolves.some((x) => x.playerId === me.id && x.puzzleId === puzzle.id)) {
+        db.puzzleSolves.push({ playerId: me.id, puzzleId: puzzle.id, solvedDate: todayKey(), createdAt: Date.now() });
+      }
+      advanceSessionPuzzle(session);
+      // No Streak, o recorde é o maior número de acertos seguidos: se a
+      // sequência atual passar o recorde, guarda-se já (a sessão pode
+      // acabar no próximo erro e o recorde fica na mesma).
+      if (session.kind === "streak" && session.solved > me.bestStreak) { me.bestStreak = session.solved; me.updatedAt = Date.now(); }
+    }
+    save();
+    return { ...r, session: trainingSessionPublic(session, me) };
+  },
+  // --- Lote B: Treino de coordenadas (o cliente joga contra o tempo;
+  // aqui só se valida e guarda o recorde — a pontuação é recalculada
+  // no servidor, por isso um valor inventado pelo cliente não vale).
+  "POST /api/training/coordinates/score": async ({ body, headers }) => {
+    const me = authPlayer({ body, headers });
+    if (!me) err("Faça login para guardar o recorde de coordenadas.", 401);
+    const duration = Number(body.duration);
+    if (!COORDINATES_DURATIONS.includes(duration)) err("Duração inválida (30 ou 60 segundos).");
+    const correct = Math.max(0, Math.floor(Number(body.correct) || 0));
+    const wrong = Math.max(0, Math.floor(Number(body.wrong) || 0));
+    const score = coordinatesScore(correct, wrong);
+    ensureTraining(me);
+    if (!me.bestCoordinates || score > me.bestCoordinates.score) {
+      me.bestCoordinates = { score, correct, duration };
+      me.updatedAt = Date.now();
+    }
+    save();
+    return { score, correct, wrong, duration, best: me.bestCoordinates };
+  },
+  // --- Lote B: Treino de finais (rei+torre / rei+dama vs rei) ---
+  // É um jogo contra o computador com uma posição inicial de final e
+  // um limite de 50 lances do jogador; o motor (Stockfish fácil/médio)
+  // defende com as pretas. Reaproveita o jogo bot (lances legais,
+  // desistência e estado), com o contador de lances por cima.
+  "POST /api/endgame/new": async ({ body, headers }) => {
+    const actor = botActor({ body, headers });
+    if (!actor.me && !actor.guestId) err("Faça login ou jogue sem cadastro.", 401);
+    const me = actor.me;
+    const type = ENDGAME_TYPES[body.type] ? body.type : "rook";
+    const level = BOT_LEVELS[body.level] ? body.level : "facil";
+    const now = Date.now();
+    const startFen = ENDGAME_TYPES[type].fen;
+    const bg = { id: db.nextBotGameId++, playerId: me?.id ?? null, guestId: me ? null : actor.guestId, level, playerColor: "w", timeControl: "none", variant: "padrao", initialFen: startFen, checks: { white: 0, black: 0 }, initialMs: null, incrementMs: 0, fen: startFen, moves: "[]", status: "active", result: null, endReason: null, whiteMs: null, blackMs: null, turnStartedAt: now, createdAt: now, updatedAt: now, endgameType: type, endgameMoves: 0, hintsUsed: 0 };
+    db.botGames.push(bg);
+    save();
+    return { botGame: toBotState(bg, me) };
+  },
+  "POST /api/endgame/move": async ({ body, headers }) => {
+    const actor = botActor({ body, headers });
+    const bg = db.botGames.find((x) => x.id === Number(body.botGameId));
+    if (!bg || !botGameOwner(bg, actor) || !bg.endgameType) err("Treino de finais não encontrado.", 404);
+    const me = actor.me;
+    if (bg.status !== "active") err("Este treino já terminou.");
+    const chess = new Chess(bg.fen);
+    if (chess.turn() !== "w") err("Agora é a vez do computador.");
+    let played;
+    try { played = botApplyMove(bg, { from: body.from, to: body.to, promotion: body.promotion || "q" }); }
+    catch { err("Lance ilegal."); }
+    bg.endgameMoves = (bg.endgameMoves || 0) + 1;
+    // Mate do jogador ganha na hora; aos 50 lances do jogador é empate
+    // pela regra dos 50 lances (o mate no lance 50 ainda vale).
+    const cap = endgameStatusAfterMove({ isMate: new Chess(bg.fen).isCheckmate(), playerMoves: bg.endgameMoves });
+    if (cap === "checkmate") { bg.status = "finished"; bg.result = "1-0"; bg.endReason = "checkmate"; }
+    else if (cap === "fifty") { bg.status = "finished"; bg.result = "1/2-1/2"; bg.endReason = "fifty"; }
+    else if (bg.status === "active") {
+      const mv = await botChooseMove(bg.fen, bg.level);
+      if (mv) botApplyMove(bg, { from: mv.from, to: mv.to, promotion: mv.promotion || "q" });
+      else { bg.status = "finished"; bg.result = "1/2-1/2"; bg.endReason = "stalemate"; }
+    }
+    save();
+    return { botGame: toBotState(bg, me) };
+  },
+  // Dica do final: o melhor lance do Stockfish para a posição atual.
+  // Se o motor falhar, cai no motor próprio (sempre devolve um lance).
+  "GET /api/endgame/hint": async ({ q, headers }) => {
+    const actor = botActor({ body: { guestId: q.guestId }, headers });
+    const bg = db.botGames.find((x) => x.id === Number(q.botGameId));
+    if (!bg || !botGameOwner(bg, actor) || !bg.endgameType) err("Treino de finais não encontrado.", 404);
+    if (bg.status !== "active") err("Este treino já terminou.");
+    const chess = new Chess(bg.fen);
+    if (chess.turn() !== "w") err("Agora é a vez do computador — espera pela resposta.");
+    let mv = null;
+    try { mv = await stockfishBestMove(bg.fen, { skill: 20, depth: 10, timeoutMs: 12000 }); } catch { mv = null; }
+    if (!mv) mv = botChooseMoveLocal(bg.fen, "dificil");
+    if (!mv) err("Sem lance possível.");
+    const played = new Chess(bg.fen).move({ from: mv.from, to: mv.to, promotion: mv.promotion || "q" });
+    const labels = { p: "Peão", n: "Cavalo", b: "Bispo", r: "Torre", q: "Dama", k: "Rei" };
+    bg.hintsUsed = (bg.hintsUsed || 0) + 1;
+    save();
+    return { from: mv.from, to: mv.to, san: played.san, piece: played.piece, pieceLabel: labels[played.piece] || played.piece, hintsUsed: bg.hintsUsed };
   },
 };
 function analyzeOpenings(games, username) {

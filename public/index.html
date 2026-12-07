@@ -56,6 +56,7 @@
   .coord{position:absolute;font-size:11px;font-weight:700;line-height:1;pointer-events:none}
   .coord-f{right:3px;bottom:2px}
   .coord-r{left:3px;top:2px}
+  .coord-all{left:50%;top:50%;transform:translate(-50%,-50%);font-size:13px}
   .light .coord{color:#b58863}.dark .coord{color:#f0d9b5}
   .light{background:#f0d9b5}.dark{background:#b58863}
   .sq.sel{outline:3px solid #7fa650;outline-offset:-3px}
@@ -128,6 +129,13 @@ let notationOpen=true, lastNotationMoves=0;
 let dragState=null, moveAnim=null, dragHandledAt=0;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
 let botGameId=null;
+// Lote B — Puzzle Rush / Streak: sessão ativa no servidor + posição local.
+let tSession=null, tSessionFen=null, tSessionSelected=null, tSessionMsg='', tSessionExpiresAt=0, rushFinalizing=false;
+// Lote B — Treino de coordenadas: jogo local contra o tempo (o recorde
+// vai para o servidor no fim, com a pontuação recalculada lá).
+let coordGame=null;
+// Lote B — Treino de finais: dica mostrada na partida (o lance vem do Stockfish).
+let endgameHint='';
 // Som dos lances (WebAudio, sem ficheiros externos): clique curto no
 // lance normal, som grave na captura, dois tons no xeque/xeque-mate.
 // O botão 🔊/🔇 no jogo liga/desliga; a escolha fica guardada no aparelho.
@@ -331,7 +339,7 @@ async function loadTournaments(){try{tournaments=(await api('/api/tournaments'))
 async function loadLive(){try{liveData=await api('/api/live?guestId='+guestId);}catch{liveData=null;}}
 function puzzleRow(p){const d=p.difficulty==='facil'?'Fácil':p.difficulty==='medio'?'Médio':'Difícil';return `<div class="row"><button data-puzzle="${p.id}">${p.solved?'✓ ':''}${esc(p.title)}</button><span class="muted">${esc(p.theme)} · <span class="diff-${p.difficulty}">${d}</span> · ${esc(p.goal)}${p.source?` · via ${esc(p.source)}`:''}</span></div>`;}
 function renderTraining(app,h){
-  h+=`<div class="tabs">${[['problemas','🧩 Problemas'],['aprender','📖 Aprender a Jogar'],['aberturas','♟️ Aberturas']].map(([k,l])=>`<button class="${subTreino===k?'':'sec'}" data-sub="${k}">${l}</button>`).join('')}</div>`;
+  h+=`<div class="tabs">${[['problemas','🧩 Problemas'],['rush','⚡ Puzzle Rush'],['streak','🔥 Streak'],['coordenadas','🎯 Coordenadas'],['finais','♔ Finais'],['aprender','📖 Aprender a Jogar'],['aberturas','♟️ Aberturas']].map(([k,l])=>`<button class="${subTreino===k?'':'sec'}" data-sub="${k}">${l}</button>`).join('')}</div>`;
   if(puzzle){
     const b=fenBoard(puzzleFen);
     h+=`<div class="card"><h2>${puzzle.solved?'✓ ':''}${esc(puzzle.title)}</h2><p class="muted">${esc(puzzle.theme)} · ${esc(puzzle.goal)}${puzzle.source?` · via ${esc(puzzle.source)}`:''}</p><div class="board">`;
@@ -352,8 +360,70 @@ function renderTraining(app,h){
     h+=`<div class="card"><h2>Aberturas</h2>${(learn?.openings||[]).map(o=>`<div class="card"><b>${esc(o.name)}</b><p class="muted">${esc(o.idea)}</p><p>Lances: ${o.moves.join(' ')}</p><p class="muted">⚠️ ${esc(o.trap)}</p></div>`).join('')}</div>`;
     app.innerHTML=h; bindTabs(); document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;render();}); return;
   }
+  if(subTreino==='rush'||subTreino==='streak'){
+    const kind=subTreino, isRush=kind==='rush';
+    const label=isRush?'⚡ Puzzle Rush':'🔥 Puzzle Streak';
+    const desc=isRush?'3 minutos, o máximo de problemas que conseguir. 3 erros e acaba. Cada acerto vale 10 pontos + 2 por cada acerto seguido.':'Sem relógio — acaba ao primeiro erro. A dificuldade sobe com os acertos: fácil, depois médio, depois difícil.';
+    const best=isRush?(training?.bestRush?`Melhor Rush: ${training.bestRush.solved} problemas · ${training.bestRush.score} pontos`:'Sem recorde ainda — jogue o primeiro Rush!'):(training?.bestStreak?`Melhor Streak: ${training.bestStreak} acertos seguidos`:'Sem recorde ainda — jogue o primeiro Streak!');
+    h+=`<div class="card"><h2>${label}</h2><p class="muted">${desc}</p><p class="muted">${best}</p>`;
+    if(!tSession||tSession.kind!==kind){
+      h+=`<div class="row"><button id="startSessionBtn">Começar ${label}</button></div><span id="sessionMsg">${esc(tSessionMsg)}</span>`;
+    } else if(tSession.status==='finished'){
+      const endTxt=tSession.endReason==='timeout'?'⏱ Tempo esgotado!':tSession.endReason==='mistakes'?'❌ 3 erros — fim do Rush!':tSession.endReason==='first-mistake'?'❌ Primeiro erro — fim do Streak!':'Fim do treino.';
+      h+=`<p><b>${endTxt}</b></p><p>Problemas resolvidos: <b>${tSession.solved}</b>${isRush?` · Pontos: <b>${tSession.score}</b>`:''} · Melhor sequência: <b>${tSession.bestStreak}</b></p><p class="muted">${best}</p><div class="row"><button id="startSessionBtn">Jogar de novo</button></div><span id="sessionMsg"></span>`;
+    } else {
+      const p=tSession.puzzle;
+      const stats=isRush?`<span id="rushTimer">${fmt(tSessionExpiresAt-Date.now())}</span> · ✅ ${tSession.solved} · ❌ ${tSession.mistakes}/3 · 🔥 ${tSession.streak} · ⭐ ${tSession.score} pts`:`🔥 ${tSession.streak} acertos seguidos · ✅ ${tSession.solved} · ⭐ ${tSession.score} pts`;
+      h+=`<p><b>${stats}</b></p><p class="muted">${esc(p.title)} · ${esc(p.theme)} · ${esc(p.goal)}</p><div class="board">`;
+      const b=fenBoard(tSessionFen);
+      for(let r=0;r<8;r++)for(let c=0;c<8;c++){const sq=sqName(r,c);const pc=b[r][c];h+=`<div class="sq ${(r+c)%2===0?'light':'dark'} ${pc?(pc===pc.toUpperCase()?'w':'b'):''} ${tSessionSelected===sq?'sel':''}" data-ssq="${sq}">${pc?PIECES[pc]:''}</div>`;}
+      h+=`</div><p>${esc(tSessionMsg)||'Clique numa peça e depois na casa de destino.'}</p><div class="row"><button id="hintSessionBtn">💡 Dica</button><button class="sec" id="quitSessionBtn">Desistir e recomeçar</button></div>`;
+    }
+    h+=`</div>`;
+    app.innerHTML=h; bindTabs();
+    document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;puzzle=null;render();});
+    const sb=$('#startSessionBtn'); if(sb)sb.onclick=()=>startTrainingSession(kind);
+    document.querySelectorAll('[data-ssq]').forEach(el=>el.onclick=()=>onSessionSquare(el.dataset.sq));
+    const hb=$('#hintSessionBtn'); if(hb)hb.onclick=async()=>{try{const r=await api(`/api/puzzle-hint?puzzleId=${tSession.puzzle.id}&moveIndex=${tSession.moveIndex}`);tSessionMsg=`Dica: mova ${r.pieceLabel} de ${r.from} para ${r.to}.`;render();}catch{tSessionMsg='Não foi possível mostrar a dica.';render();}};
+    const qb=$('#quitSessionBtn'); if(qb)qb.onclick=()=>startTrainingSession(kind);
+    return;
+  }
+  if(subTreino==='coordenadas'){
+    const best=training?.bestCoordinates?`Melhor: ${training.bestCoordinates.score} pontos (${training.bestCoordinates.correct} acertos em ${training.bestCoordinates.duration}s)`:'Sem recorde ainda.';
+    h+=`<div class="card"><h2>🎯 Treino de coordenadas</h2><p class="muted">O site diz uma casa (ex.: e4) e você clica nela no tabuleiro, contra o tempo. Acerto: +10 pontos. Erro: −5 pontos.</p><p class="muted">${best}</p>`;
+    if(!coordGame||!coordGame.active){
+      if(coordGame&&coordGame.finished){
+        h+=`<p><b>Fim!</b> Acertos: ${coordGame.correct} · Erros: ${coordGame.wrong} · Pontos: <b>${coordGame.score}</b></p><p class="muted">${esc(coordGame.bestNote||'')}</p>`;
+      }
+      h+=`<div class="row"><label>Duração <select id="coordDur"><option value="30">30 segundos</option><option value="60">60 segundos</option></select></label><button id="startCoordBtn">Começar</button></div>`;
+    } else {
+      const score=Math.max(0,10*coordGame.correct-5*coordGame.wrong);
+      h+=`<p><b>Clique na casa: ${coordGame.target}</b> · <span id="coordTimer">${fmt(coordGame.endsAt-Date.now())}</span></p><p class="muted">✅ ${coordGame.correct} acertos · ❌ ${coordGame.wrong} erros · ⭐ ${score} pontos</p><div class="board">`;
+      for(let r=0;r<8;r++)for(let c=0;c<8;c++){const sq=sqName(r,c);h+=`<div class="sq ${(r+c)%2===0?'light':'dark'}" data-csq="${sq}"><span class="coord coord-all">${sq}</span></div>`;}
+      h+=`</div><p class="muted">As coordenadas estão marcadas em todas as casas durante o treino.</p><div class="row"><button class="sec" id="stopCoordBtn">Terminar</button></div>`;
+    }
+    h+=`</div>`;
+    app.innerHTML=h; bindTabs();
+    document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;puzzle=null;render();});
+    const cb=$('#startCoordBtn'); if(cb)cb.onclick=()=>{const d=+($('#coordDur')?.value||30);coordGame={duration:d,target:randomSquare(),correct:0,wrong:0,endsAt:Date.now()+d*1000,active:true,finished:false,score:0,bestNote:''};render();};
+    document.querySelectorAll('[data-csq]').forEach(el=>el.onclick=()=>onCoordSquare(el.dataset.csq));
+    const sb2=$('#stopCoordBtn'); if(sb2)sb2.onclick=()=>finishCoordGame();
+    return;
+  }
+  if(subTreino==='finais'){
+    h+=`<div class="card"><h2>♔ Treino de finais</h2><p class="muted">Dê xeque-mate com rei e torre (ou rei e dama) contra o rei sozinho, contra o computador. Você joga sempre de brancas. O treino acaba no mate ou aos 50 lances (regra dos 50 lances). Use a 💡 Dica na partida se travar.</p><div class="row"><label>Final <select id="endType"><option value="rook">Rei + torre vs rei</option><option value="queen">Rei + dama vs rei</option></select></label><label>Nível do computador <select id="endLevel"><option value="facil">Fácil</option><option value="medio">Médio</option></select></label><button id="startEndBtn">Começar o treino</button></div><span id="endMsg"></span></div>`;
+    app.innerHTML=h; bindTabs();
+    document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;puzzle=null;render();});
+    $('#startEndBtn').onclick=async()=>{try{const r=await post('/api/endgame/new',{type:$('#endType').value,level:$('#endLevel').value});game=r.botGame;botGameId=game.id;gameId=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;reviewPly=null;premove=null;endgameHint='';render();}catch(e){const m=$('#endMsg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+    return;
+  }
   if(!training){h+=`<div class="card"><p class="muted">Carregando problemas…</p></div>`;app.innerHTML=h;bindTabs();return;}
-  h+=`<div class="card"><h2>Problemas de hoje (${training.dateKey})</h2><p class="muted">Resolvidos hoje: ${training.solvedTodayCount}/${training.daily.length} · Total: ${training.totalSolved}/12</p>${training.daily.map(puzzleRow).join('')}</div>`;
+  h+=`<div class="card"><h2>Problemas de hoje (${training.dateKey})</h2><p class="muted">Resolvidos hoje: ${training.solvedTodayCount}/${training.daily.length} · Total: ${training.totalSolved}/${training.catalog.length}</p>${training.daily.map(puzzleRow).join('')}</div>`;
+  const bests=[];
+  if(training.bestRush)bests.push(`⚡ Rush: ${training.bestRush.solved} problemas · ${training.bestRush.score} pts`);
+  if(training.bestStreak)bests.push(`🔥 Streak: ${training.bestStreak}`);
+  if(training.bestCoordinates)bests.push(`🎯 Coordenadas: ${training.bestCoordinates.score} pts (${training.bestCoordinates.duration}s)`);
+  if(bests.length)h+=`<div class="card"><h2>Seus recordes de treino</h2><p class="muted">${bests.join(' · ')}</p></div>`;
   if(training.personal?.length)h+=`<div class="card"><h2>Seus problemas personalizados</h2><p class="muted">Gerados a partir das suas contas vinculadas (Lichess/Chess.com).</p>${training.personal.map(p=>`<div class="row"><button data-puzzle="${p.id}">${esc(p.title)}</button><span class="muted">${esc(p.source||'')}</span></div>`).join('')}</div>`;
   h+=`<div class="card"><h2>Acervo completo</h2>${training.catalog.map(puzzleRow).join('')}</div>`;
   app.innerHTML=h; bindTabs(); document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;render();});
@@ -374,6 +444,56 @@ async function onPuzzleSquare(sq){
     return;
   }
   puzzleSelected=sq;render();
+}
+// Lote B — Puzzle Rush / Streak: começar sessão e jogar um lance nela.
+// O servidor guarda a sessão (tempo, erros, pontos, recorde); aqui só
+// se mostra o tabuleiro do problema atual.
+async function startTrainingSession(kind){
+  try{
+    const r=await post('/api/training/session/start',{kind});
+    tSession=r.session; tSessionFen=r.session.puzzle.fen; tSessionSelected=null; tSessionMsg=''; tSessionExpiresAt=Date.now()+(r.session.remainingMs||0);
+    render();
+  }catch(e){tSessionMsg=e.message;render();}
+}
+async function onSessionSquare(sq){
+  if(!tSession||tSession.status!=='active')return;
+  if(tSessionSelected){
+    const from=tSessionSelected,to=sq; tSessionSelected=null;
+    const prevScore=tSession.score;
+    try{
+      const r=await post('/api/training/session/move',{sessionId:tSession.id,from,to});
+      tSession=r.session;
+      if(r.correct==null){tSessionMsg='⏱ Tempo esgotado!';render();return;}
+      if(!r.correct){tSessionMsg=r.playedSan?`Lance ${r.playedSan} não é a solução.${tSession.status==='finished'?' Fim do treino.':' Tente de novo.'}`:'Lance inválido. Tente de novo.';render();return;}
+      // Resolvido: o tabuleiro passa ao problema seguinte; senão, fica
+      // na posição após a resposta do adversário.
+      tSessionFen=r.solved?(tSession.puzzle?tSession.puzzle.fen:r.fen):r.fen;
+      tSessionMsg=r.solved?`🎉 Problema resolvido! +${tSession.score-prevScore} pontos (total ${tSession.score}).`:`Correto! ${r.playedSan}${r.opponentSan?` — o adversário responde ${r.opponentSan}`:''}. Continue.`;
+      if(r.solved)await loadTraining();
+      render();
+    }catch(e){tSessionMsg=esc(e.message);render();}
+    return;
+  }
+  tSessionSelected=sq;render();
+}
+// Lote B — Treino de coordenadas: casa aleatória, clique nela.
+function randomSquare(){return 'abcdefgh'[Math.floor(Math.random()*8)]+(1+Math.floor(Math.random()*8));}
+function onCoordSquare(sq){
+  if(!coordGame||!coordGame.active)return;
+  if(sq===coordGame.target){coordGame.correct++;let nt=randomSquare();while(nt===coordGame.target)nt=randomSquare();coordGame.target=nt;}
+  else coordGame.wrong++;
+  render();
+}
+async function finishCoordGame(){
+  if(!coordGame||!coordGame.active)return;
+  coordGame.active=false; coordGame.finished=true;
+  coordGame.score=Math.max(0,10*coordGame.correct-5*coordGame.wrong);
+  try{
+    const r=await post('/api/training/coordinates/score',{duration:coordGame.duration,correct:coordGame.correct,wrong:coordGame.wrong});
+    coordGame.bestNote=`Recorde: ${r.best.score} pontos (${r.best.correct} acertos em ${r.best.duration}s).`;
+    await loadTraining();
+  }catch(e){coordGame.bestNote='';}
+  render();
 }
 function tournamentCard(t){
   const isArena=t.format==='arena';
@@ -612,7 +732,7 @@ function renderGame(app){
   const clockWHtml = `<span class="clock ${game.turn==='w'&&game.status==='active'?'turn':''} ${c.whiteMs<30000?'low':''}" id="clockW">♔ ${esc(game.white.name)} (${game.white.rating}) — ${fmt(c.whiteMs)}</span>`;
   // Com o tabuleiro virado, o relógio do jogador (pretas) fica embaixo.
   const clocksHtml = flipped ? clockWHtml + clockBHtml : clockBHtml + clockWHtml;
-  let h=`<div class="card">${isBot?`<p><b>🤖 Contra o computador · ${esc(game.levelLabel||'')} · ${tcLabel(game.timeControl)}</b></p><p class="muted">Partida de treino — não vale Elo e não entra no ranking.</p>`:''}${checkBanner}${mateBanner}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
+  let h=`<div class="card">${game.endgameType?'':isBot?`<p><b>🤖 Contra o computador · ${esc(game.levelLabel||'')} · ${tcLabel(game.timeControl)}</b></p><p class="muted">Partida de treino — não vale Elo e não entra no ranking.</p>`:''}${game.endgameType?`<p><b>♔ Treino de finais · ${esc(game.endgameLabel||'')}</b></p><p class="muted">Dê xeque-mate com ${game.endgameType==='rook'?'rei e torre':'rei e dama'} contra o rei sozinho. Lances: ${game.endgameMoves??0}/50 · restam ${game.endgameMovesLeft??50}${game.hintsUsed?` · 💡 dicas usadas: ${game.hintsUsed}`:''}</p>${endgameHint?`<p>💡 ${esc(endgameHint)}</p>`:''}${game.status==='finished'&&game.endReason==='fifty'?'<p><b>Fim dos 50 lances — empate pela regra dos 50 lances.</b> Treine de novo e tente dar o mate mais rápido!</p>':''}${game.status==='finished'&&game.endReason==='checkmate'?'<p><b>🎉 Xeque-mate! Final treinado com sucesso.</b></p>':''}`:''}${checkBanner}${mateBanner}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
     ${clocksHtml}</div>`}
   <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'}${game.casual?' · Partida casual (sem Elo)':''} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${game.variantRule?`<p class="muted">📜 ${esc(game.variantRule)}${game.variant==='3check'?` Xeques — Brancas ${game.checks?.white??0} · Pretas ${game.checks?.black??0}`:''}</p>`:''}${eloLine}${game.status==='finished'&&isBot&&!profile?'<p class="muted">🙂 Gostou? Crie sua conta grátis para jogar online, entrar no ranking Elo e participar de torneios.</p>':''}
   <div class="game-wrap"><div class="board-col"><div class="board">`;
@@ -640,6 +760,7 @@ function renderGame(app){
   if(game.status==='active'&&me){
     if(!isBot)h+=`<button id="drawBtn">Propor empate</button>`;
     h+=`<button class="sec" id="resignBtn">Desistir</button>`;
+    if(game.endgameType)h+=`<button id="hintEndBtn">💡 Dica</button>`;
     if(game.drawOfferForMe)h+=`<button id="accDraw">Aceitar empate</button><button class="sec" id="decDraw">Recusar empate</button>`;
   }
   if(game.status==='finished'&&me){
@@ -682,6 +803,7 @@ function renderGame(app){
   document.querySelectorAll('[data-drop]').forEach(el=>el.onclick=()=>{selected='drop:'+el.dataset.drop;});
   const db=$('#drawBtn');if(db)db.onclick=async()=>{await post('/api/draw-offer',{gameId});refreshGame();};
   const rb=$('#resignBtn');if(rb)rb.onclick=async()=>{if(confirm('Desistir da partida?')){if(isBot){const r=await post('/api/bot/resign',{botGameId});game=r.botGame;render();}else{await post('/api/resign',{gameId});refreshGame();}}};
+  const he=$('#hintEndBtn');if(he)he.onclick=async()=>{try{const r=await api(`/api/endgame/hint?botGameId=${botGameId}&guestId=${guestId}`);endgameHint=`Mova ${r.pieceLabel} de ${r.from} para ${r.to}.`;render();}catch(e){endgameHint='Não foi possível mostrar a dica.';render();}};
   const nb=$('#newBotBtn');if(nb)nb.onclick=()=>{botGameId=null;game=null;lastGameSig='';selected=null;legal=[];legalCaptures=[];pendingMove=null;reviewPly=null;premove=null;render();refreshLobby();};
   const ad=$('#accDraw');if(ad)ad.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:true});refreshGame();};
   const dd=$('#decDraw');if(dd)dd.onclick=async()=>{await post('/api/draw-respond',{gameId,accept:false});refreshGame();};
@@ -734,7 +856,7 @@ async function doMove(from,to){
   let promotion;const piece=pieceAt(from);
   if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
   if(applyMoveLocal(from,to,promotion)){pendingMove=from+to;render();}
-  try{const r=game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});pendingMove=null;game=game.kind==='bot'?r.botGame:r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}
+  try{const r=game.endgameType?await post('/api/endgame/move',{botGameId,from,to,promotion}):game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});pendingMove=null;game=(game.endgameType||game.kind==='bot')?r.botGame:r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}
   catch(e){pendingMove=null;const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';refreshGame();}
 }
 // Pré-lance: se está guardado e chegou a minha vez, joga sozinho
@@ -848,6 +970,24 @@ if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.se
   // digitar. Quando chega a hora, recarrega a lista de torneios (o
   // servidor já começou o lote e criou o próximo).
   setInterval(()=>{const el=document.getElementById('hourlyCountdown');if(!el)return;if(!hourlyNextStart){el.textContent='Sem torneio de hora em hora aberto agora.';return;}el.textContent='Próximo início em '+fmtCountdown(hourlyNextStart-Date.now());if(view==='torneios'&&Date.now()>=hourlyNextStart){hourlyNextStart=null;loadTournaments().then(render);}},1000);
+  // Lote B — relógios do treino: só o texto muda, a cada 1s. No Rush,
+  // quando o tempo acaba, o servidor fecha a sessão (tempo esgotado);
+  // nas Coordenadas, o jogo termina no aparelho e o recorde vai para
+  // o servidor com a pontuação recalculada lá.
+  setInterval(()=>{
+    const rt=document.getElementById('rushTimer');
+    if(rt&&tSession&&tSession.kind==='rush'&&tSession.status==='active'){
+      const left=tSessionExpiresAt-Date.now();
+      if(left<=0){rt.textContent='0:00';if(!rushFinalizing){rushFinalizing=true;api('/api/training/session?id='+tSession.id).then(r=>{tSession=r.session;rushFinalizing=false;render();}).catch(()=>{rushFinalizing=false;});}}
+      else rt.textContent=fmt(left);
+    }
+    const ct=document.getElementById('coordTimer');
+    if(ct&&coordGame&&coordGame.active&&!coordGame.finished){
+      const left=coordGame.endsAt-Date.now();
+      if(left<=0){ct.textContent='0:00';finishCoordGame();}
+      else ct.textContent=fmt(left);
+    }
+  },1000);
 })();
 </script>
 </body>

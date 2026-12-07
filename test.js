@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages, PUZZLES, validatePuzzleSolution, playPuzzleMove, rushPointsForSolve, streakDifficulty, coordinatesScore, createTrainingSession, finishTrainingSession, trainingSessionPublic, endgameStatusAfterMove, RUSH_DURATION_MS, RUSH_MAX_MISTAKES, ENDGAME_MAX_MOVES, COORDINATES_DURATIONS, ENDGAME_TYPES } from "./server.js";
 import { Chess } from "chess.js";
 import fs from "node:fs";
 import WebSocket from "ws";
@@ -389,7 +389,7 @@ try {
   check("torneio sem relógio é criado", !!tourNone.tournament?.id && tourNone.tournament.timeControl === "none");
 
   const tr = await api("/api/training", { token: t1 });
-  check("treino: 5 problemas do dia locais + acervo de 12 (o do Lichess vai à frente quando o Lichess responde)", tr.catalog.length === 12 && tr.daily.filter((p) => !p.source).length === 5, `diários=${tr.daily.length} locais=${tr.daily.filter((p) => !p.source).length}`);
+  check("treino: 5 problemas do dia locais + acervo de 32 (o do Lichess vai à frente quando o Lichess responde)", tr.catalog.length === 32 && tr.daily.filter((p) => !p.source).length === 5, `diários=${tr.daily.length} locais=${tr.daily.filter((p) => !p.source).length}`);
   const learn = await api("/api/learn");
   check("aprender a jogar: 6 peças + 7 aberturas", learn.pieces.length === 6 && learn.openings.length === 7);
   const hint = await api(`/api/puzzle-hint?puzzleId=mate-pastor&moveIndex=0`);
@@ -399,7 +399,7 @@ try {
   // A dama já está em h5 no FEN do problema (a posição é após 3...Nc6).
   check("dica: mate do pastor diz 'Dama de h5 para f7'", hint.from === "h5" && hint.to === "f7" && hint.pieceLabel === "Dama", `de ${hint.from} para ${hint.to}`);
   const hintEspeto = await api(`/api/puzzle-hint?puzzleId=espeto-torre&moveIndex=0`);
-  check("dica: espeto de torre diz 'Torre de e1 para e5' (Te5+, ganha a dama)", hintEspeto.from === "e1" && hintEspeto.to === "e5" && hintEspeto.pieceLabel === "Torre", `de ${hintEspeto.from} para ${hintEspeto.to}`);
+  check("dica: espeto de torre diz 'Torre de a5 para e5' (Te5+, ganha a dama)", hintEspeto.from === "a5" && hintEspeto.to === "e5" && hintEspeto.pieceLabel === "Torre", `de ${hintEspeto.from} para ${hintEspeto.to}`);
   const hintGarfo = await api(`/api/puzzle-hint?puzzleId=garfo-cavalo&moveIndex=0`);
   check("dica: garfo de cavalo diz 'Cavalo de e6 para c7'", hintGarfo.from === "e6" && hintGarfo.to === "c7" && hintGarfo.pieceLabel === "Cavalo", `de ${hintGarfo.from} para ${hintGarfo.to}`);
 
@@ -1115,6 +1115,108 @@ try {
   check("lote A: página tem opção casual na fila e no desafio, variantes 3-Check/Rei do Centro e abas de ranking por ritmo", homeA.includes('id="casualChk"') && homeA.includes('id="chCasual"') && homeA.includes("Partida casual (sem Elo)") && homeA.includes("3-Check") && homeA.includes("Rei do Centro") && homeA.includes("data-rank-cat=") && homeA.includes("'bullet','Bullet'") && homeA.includes("'blitz','Blitz'") && homeA.includes("'rapidas','Rápidas'") && homeA.includes("'classico','Clássico'"));
   check("lote A: página mostra a regra da variante e os xeques na partida, e o seletor de variante no computador", homeA.includes("variantRule") && homeA.includes("Xeques — Brancas") && homeA.includes('id="botVar"'));
   check("lote A: painel de análise tem melhor lance, gráfico de avaliação e Aprender com os erros", homeA.includes("melhor lance:") && homeA.includes("eval-chart") && homeA.includes("Gráfico de avaliação") && homeA.includes("Aprender com os erros") && homeA.includes("learnBtn") && homeA.includes("Tente de novo"));
+
+  // ---- Lote B: 20 problemas novos, Puzzle Rush, Streak, Coordenadas, Finais ----
+  // Acervo: 12 antigos + 20 novos, todos verificados com chess.js.
+  check("lote B: acervo tem 32 problemas (12 antigos + 20 novos) com ids únicos", PUZZLES.length === 32 && new Set(PUZZLES.map((p) => p.id)).size === 32, `total=${PUZZLES.length}`);
+  const badPuzzles = PUZZLES.map((p) => ({ id: p.id, ...validatePuzzleSolution(p) })).filter((r) => !r.ok);
+  check("lote B: todos os 32 problemas passam na verificação chess.js (lance legal, mate quando é mate, captura quando é tática)", badPuzzles.length === 0, badPuzzles.length ? badPuzzles.map((b) => `${b.id}: ${b.errors.join("; ")}`).join(" | ") : "32/32 ok");
+  check("lote B: os 20 novos cobrem mate em 1/2, garfos, espetos, cravadas e sacrifícios", ["mate-dama-d8", "mate-torre-a8", "mate-dama-e8", "mate-cavalo-f6", "mate-bispo-f7", "mate-dama-b6", "mate-dama-h6", "mate-torre-a8-2", "mate-dama-a6", "mate-promocao-b8", "garfo-cavalo-d6", "garfo-peao-e5", "garfo-cavalo-dama", "espeto-torre-a6", "espeto-bispo-b3", "cravada-cavalo-c6", "cravada-bispo-a6", "sac-bisbo-f7", "sac-torre-e8", "sac-torre-a8"].every((id) => PUZZLES.some((p) => p.id === id)));
+  // Pontuação do Rush (10 + 2 por acerto seguido), dificuldade do Streak
+  // e pontos das Coordenadas (10 por acerto, -5 por erro, mínimo 0).
+  check("lote B: Rush — 1º acerto vale 10, com 1 acerto seguido vale 12, com 4 vale 18", rushPointsForSolve(0) === 10 && rushPointsForSolve(1) === 12 && rushPointsForSolve(4) === 18);
+  check("lote B: Streak — fácil com 0-2 acertos, médio com 3-5, difícil a partir de 6", streakDifficulty(0) === "facil" && streakDifficulty(2) === "facil" && streakDifficulty(3) === "medio" && streakDifficulty(5) === "medio" && streakDifficulty(6) === "dificil" && streakDifficulty(10) === "dificil");
+  check("lote B: Coordenadas — 5 acertos e 1 erro valem 45; 0 acertos e 3 erros valem 0", coordinatesScore(5, 1) === 45 && coordinatesScore(0, 3) === 0 && coordinatesScore(1, 0) === 10 && COORDINATES_DURATIONS.join(",") === "30,60");
+  check("lote B: fim de final — mate ganha, 50 lances empatam, 49 continuam", endgameStatusAfterMove({ isMate: true, playerMoves: 10 }) === "checkmate" && endgameStatusAfterMove({ isMate: false, playerMoves: 50 }) === "fifty" && endgameStatusAfterMove({ isMate: false, playerMoves: 49 }) === null && ENDGAME_MAX_MOVES === 50);
+  const rushUnit = createTrainingSession(999, "rush");
+  check("lote B: sessão Rush dura 3 minutos e embaralha os 32 problemas sem repetir", rushUnit.kind === "rush" && rushUnit.expiresAt - rushUnit.startedAt === RUSH_DURATION_MS && RUSH_DURATION_MS === 180000 && rushUnit.order.length === 32 && new Set(rushUnit.order).size === 32 && rushUnit.currentPuzzleId === rushUnit.order[0]);
+  const streakUnit = createTrainingSession(999, "streak");
+  check("lote B: sessão Streak não tem relógio e começa com um problema fácil", streakUnit.kind === "streak" && streakUnit.expiresAt === null && PUZZLES.find((p) => p.id === streakUnit.currentPuzzleId)?.difficulty === "facil");
+  // Resolver um problema pela sessão: usa a solução do catálogo.
+  const solvePuzzleViaSession = async (sessionId, puzzleId) => {
+    const p = PUZZLES.find((x) => x.id === puzzleId);
+    const c = new Chess(p.fen);
+    let last = null;
+    for (let i = 0; i < p.solution.length; i += 2) {
+      const mv = c.move(p.solution[i]);
+      last = await post("/api/training/session/move", { sessionId, from: mv.from, to: mv.to, promotion: mv.promotion || "q" }, t1);
+      if (i + 1 < p.solution.length) c.move(p.solution[i + 1]);
+    }
+    return last;
+  };
+  // Um lance legal mas errado para o problema atual (moveIndex 0).
+  const wrongMoveForSession = (sessionPuzzleId) => {
+    const p = PUZZLES.find((x) => x.id === sessionPuzzleId);
+    const c = new Chess(p.fen);
+    const bad = c.moves({ verbose: true }).find((m) => m.san !== p.solution[0]);
+    return bad ? { from: bad.from, to: bad.to, promotion: bad.promotion || "q" } : null;
+  };
+  const rushNoAuth = await post("/api/training/session/start", { kind: "rush" }).then(() => false).catch(() => true);
+  check("lote B: Rush sem login é recusado (o recorde precisa de conta)", rushNoAuth);
+  const rushStart = await post("/api/training/session/start", { kind: "rush" }, t1);
+  check("lote B: Rush começa ativo com 3 minutos e um problema", rushStart.session?.kind === "rush" && rushStart.session?.status === "active" && rushStart.session?.remainingMs > 0 && rushStart.session?.remainingMs <= 180000 && !!rushStart.session?.puzzle?.fen, `restam=${rushStart.session?.remainingMs}ms`);
+  const rushId = rushStart.session.id;
+  const rushSolve1 = await solvePuzzleViaSession(rushId, rushStart.session.puzzle.id);
+  check("lote B: Rush — resolver o 1º problema vale 10 pontos (solved 1, score 10)", rushSolve1.solved === true && rushSolve1.session.solved === 1 && rushSolve1.session.score === 10, `solved=${rushSolve1.session.solved} score=${rushSolve1.session.score}`);
+  const rushBad = wrongMoveForSession(rushSolve1.session.puzzle.id);
+  const rushWrong = await post("/api/training/session/move", { sessionId: rushId, ...rushBad }, t1);
+  check("lote B: Rush — lance errado conta 1 erro e quebra a sequência (mistakes 1, streak 0)", rushWrong.correct === false && rushWrong.session.mistakes === 1 && rushWrong.session.streak === 0 && rushWrong.session.status === "active");
+  const rushSolve2 = await solvePuzzleViaSession(rushId, rushWrong.session.puzzle.id);
+  check("lote B: Rush — resolver depois do erro vale 10 (sequência recomeça)", rushSolve2.session.solved === 2 && rushSolve2.session.score === 20, `score=${rushSolve2.session.score}`);
+  const rushSolve3 = await solvePuzzleViaSession(rushId, rushSolve2.session.puzzle.id);
+  check("lote B: Rush — 2º acerto seguido vale 12 de bónus (score 32, solved 3)", rushSolve3.session.solved === 3 && rushSolve3.session.score === 32, `score=${rushSolve3.session.score}`);
+  const rushWrong2 = await post("/api/training/session/move", { sessionId: rushId, ...wrongMoveForSession(rushSolve3.session.puzzle.id) }, t1);
+  const rushWrong3 = await post("/api/training/session/move", { sessionId: rushId, ...wrongMoveForSession(rushWrong2.session.puzzle.id) }, t1);
+  check("lote B: Rush — 3 erros acabam a sessão (mistakes 3, finished, motivo mistakes)", rushWrong3.session.mistakes === 3 && rushWrong3.session.status === "finished" && rushWrong3.session.endReason === "mistakes");
+  const rushBest = (await api("/api/training", { token: t1 })).bestRush;
+  check("lote B: Rush — melhor resultado fica guardado (3 problemas, 32 pontos)", rushBest?.solved === 3 && rushBest?.score === 32, `melhor=${JSON.stringify(rushBest)}`);
+  const meBest = (await api("/api/me", { token: t1 })).profile;
+  check("lote B: Rush — o perfil também mostra o melhor Rush", meBest.bestRush?.solved === 3 && meBest.bestRush?.score === 32);
+  const streakStart = await post("/api/training/session/start", { kind: "streak" }, t1);
+  check("lote B: Streak começa sem relógio com um problema fácil", streakStart.session?.kind === "streak" && streakStart.session?.status === "active" && streakStart.session?.remainingMs === null && streakStart.session?.puzzle?.difficulty === "facil");
+  const streakId = streakStart.session.id;
+  const streakSolve1 = await solvePuzzleViaSession(streakId, streakStart.session.puzzle.id);
+  check("lote B: Streak — 1 acerto seguido (streak 1, solved 1)", streakSolve1.session.streak === 1 && streakSolve1.session.solved === 1);
+  const streakBest1 = (await api("/api/training", { token: t1 })).bestStreak;
+  check("lote B: Streak — o recorde é atualizado a cada acerto (melhor 1)", streakBest1 === 1);
+  const streakWrong = await post("/api/training/session/move", { sessionId: streakId, ...wrongMoveForSession(streakSolve1.session.puzzle.id) }, t1);
+  check("lote B: Streak — o primeiro erro acaba logo o treino (finished, first-mistake)", streakWrong.correct === false && streakWrong.session.status === "finished" && streakWrong.session.endReason === "first-mistake");
+  const streak2 = await post("/api/training/session/start", { kind: "streak" }, t1);
+  const streak2Id = streak2.session.id;
+  let streak2State = streak2.session;
+  for (let n = 0; n < 3; n++) { const r = await solvePuzzleViaSession(streak2Id, streak2State.puzzle.id); streak2State = r.session; }
+  check("lote B: Streak — 3 acertos seguidos e a dificuldade sobe para médio", streak2State.solved === 3 && streak2State.streak === 3 && streak2State.puzzle?.difficulty === "medio", `solved=${streak2State.solved} dificuldade=${streak2State.puzzle?.difficulty}`);
+  const streak2Wrong = await post("/api/training/session/move", { sessionId: streak2Id, ...wrongMoveForSession(streak2State.puzzle.id) }, t1);
+  check("lote B: Streak — recorde final fica guardado (melhor 3)", streak2Wrong.session.status === "finished" && (await api("/api/training", { token: t1 })).bestStreak === 3);
+  const coordNoAuth = await post("/api/training/coordinates/score", { duration: 30, correct: 5, wrong: 1 }).then(() => false).catch(() => true);
+  check("lote B: Coordenadas sem login não guardam recorde", coordNoAuth);
+  const coordBad = await post("/api/training/coordinates/score", { duration: 25, correct: 5, wrong: 0 }, t1).then(() => false).catch(() => true);
+  check("lote B: Coordenadas recusam duração inválida (só 30 ou 60 segundos)", coordBad);
+  const coord1 = await post("/api/training/coordinates/score", { duration: 30, correct: 5, wrong: 1 }, t1);
+  check("lote B: Coordenadas — 5 acertos e 1 erro em 30s valem 45 pontos e ficam como recorde", coord1.score === 45 && coord1.best?.score === 45 && coord1.best?.duration === 30, `pontos=${coord1.score}`);
+  const coord2 = await post("/api/training/coordinates/score", { duration: 60, correct: 2, wrong: 10 }, t1);
+  check("lote B: Coordenadas — 2 acertos e 10 erros valem 0 e não apagam o recorde (45)", coord2.score === 0 && coord2.best?.score === 45);
+  const coordFake = await post("/api/training/coordinates/score", { duration: 30, correct: 1, wrong: 0, score: 999 }, t1);
+  check("lote B: Coordenadas — pontuação inventada pelo cliente é ignorada (1 acerto vale 10, não 999)", coordFake.score === 10 && coordFake.best?.score === 45);
+  // Finais: rei+torre vs rei e rei+dama vs rei contra o motor.
+  const endRook = await post("/api/endgame/new", { type: "rook", level: "facil" }, t1);
+  check("lote B: Finais — treino rei+torre vs rei nasce com o jogador de brancas e 50 lances", endRook.botGame?.endgameType === "rook" && endRook.botGame?.fen === ENDGAME_TYPES.rook.fen && endRook.botGame?.myColor === "w" && endRook.botGame?.endgameMoves === 0 && endRook.botGame?.endgameMovesLeft === 50 && endRook.botGame?.timeControl === "none", `fen=${endRook.botGame?.fen}`);
+  const endHint = await api(`/api/endgame/hint?botGameId=${endRook.botGame.id}`, { token: t1 });
+  const hintLegal = (() => { try { const c = new Chess(endRook.botGame.fen); const m = c.move({ from: endHint.from, to: endHint.to, promotion: endHint.promotion || "q" }); return m.san === endHint.san; } catch { return false; } })();
+  check("lote B: Finais — a dica é um lance legal da posição (com a peça e o SAN)", !!endHint.from && !!endHint.to && !!endHint.san && hintLegal, `dica=${endHint.san} (${endHint.pieceLabel} ${endHint.from}→${endHint.to})`);
+  const endMove1 = await post("/api/endgame/move", { botGameId: endRook.botGame.id, from: "a1", to: "a6" }, t1);
+  check("lote B: Finais — Ta6 conta 1 lance (restam 49) e o computador responde", endMove1.botGame?.endgameMoves === 1 && endMove1.botGame?.endgameMovesLeft === 49 && endMove1.botGame?.moves.length === 2 && endMove1.botGame?.status === "active", `lances=${endMove1.botGame?.moves.length} estado=${endMove1.botGame?.status}`);
+  const endQueen = await post("/api/endgame/new", { type: "queen", level: "medio" }, t1);
+  check("lote B: Finais — treino rei+dama vs rei nasce com a posição certa", endQueen.botGame?.endgameType === "queen" && endQueen.botGame?.fen === ENDGAME_TYPES.queen.fen && endQueen.botGame?.endgameLabel === "Rei + dama vs rei");
+  const endBadType = await post("/api/endgame/new", { type: "cavalo", level: "facil" }, t1);
+  check("lote B: Finais — tipo inválido volta ao treino de torre", endBadType.botGame?.endgameType === "rook");
+  const endResign = await post("/api/bot/resign", { botGameId: endQueen.botGame.id }, t1);
+  check("lote B: Finais — desistir do treino de finais funciona (como no jogo contra o computador)", endResign.botGame?.status === "finished" && endResign.botGame?.endReason === "resign");
+  check("lote B: página tem as abas de treino Rush, Streak, Coordenadas e Finais", home.includes("Puzzle Rush") && home.includes("Puzzle Streak") && home.includes("Coordenadas") && home.includes("Treino de finais") && home.includes("data-sub"));
+  check("lote B: página tem o Rush/Streak com relógio, erros, pontos e recorde", home.includes("startSessionBtn") && home.includes("rushTimer") && home.includes("onSessionSquare") && home.includes("Seus recordes de treino") && home.includes("3 erros e acaba") && home.includes("primeiro erro"));
+  check("lote B: página tem as Coordenadas com casas marcadas, tempo de 30/60s e pontos por acerto", home.includes("startCoordBtn") && home.includes("coordTimer") && home.includes("coord-all") && home.includes("coordDur") && home.includes("Clique na casa:") && home.includes("+10 pontos"));
+  check("lote B: página tem os Finais com tipo/nivel, contador de 50 lances e dica do motor", home.includes("startEndBtn") && home.includes("endType") && home.includes("endgameMovesLeft") && home.includes("50 lances") && home.includes("hintEndBtn") && home.includes("endgame/hint") && home.includes("endgame/move"));
+  check("lote B: página mostra o total do acervo com o tamanho real (32) e não fixo em 12", home.includes("training.catalog.length") && !home.includes("totalSolved}/12"));
 
   const scriptMatch = home.match(/<script>([\s\S]*)<\/script>/);
   let scriptOk = false; try { new Function(scriptMatch[1]); scriptOk = true; } catch (e) { scriptOk = false; }
