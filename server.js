@@ -34,6 +34,108 @@ export const TIME_CONTROLS = {
   // Tempo livre: sem relógio, sem pressão e sem bandeira de tempo.
   "none": { initialMs: null, incrementMs: 0, label: "Sem relógio" },
 };
+// Ratings por ritmo (Lote A): cada jogador tem um rating por categoria
+// (Bullet, Blitz, Rápidas, Clássico) além do Elo global. Os títulos
+// XMN–XGM continuam pelo Elo global. Contas existentes começam com
+// 1200 em cada categoria (ver ensureRatings, chamado em normalizeDb).
+export const RATING_CATEGORIES = ["bullet", "blitz", "rapidas", "classico"];
+export const RATING_CATEGORY_LABELS = { bullet: "Bullet", blitz: "Blitz", rapidas: "Rápidas", classico: "Clássico" };
+export function categoryForTimeControl(tcKey) {
+  if (tcKey === "1+0" || tcKey === "2+1") return "bullet";
+  if (tcKey === "3+0" || tcKey === "3+2" || tcKey === "5+0" || tcKey === "5+3") return "blitz";
+  if (tcKey === "10+5" || tcKey === "15+10") return "rapidas";
+  if (tcKey === "30+20" || tcKey === "60+30") return "classico";
+  return null; // "none" (sem relógio): só o Elo global muda
+}
+// Garante os ratings por ritmo (1200) e a contagem de partidas por
+// ritmo (0) de um jogador — contas antigas, sem estes campos, começam
+// com 1200 em cada categoria, como as contas novas.
+export function ensureRatings(p) {
+  if (!p) return p;
+  if (!p.ratings || typeof p.ratings !== "object") p.ratings = {};
+  if (!p.ratingGames || typeof p.ratingGames !== "object") p.ratingGames = {};
+  for (const c of RATING_CATEGORIES) {
+    if (!Number.isFinite(p.ratings[c])) p.ratings[c] = 1200;
+    if (!Number.isInteger(p.ratingGames[c])) p.ratingGames[c] = 0;
+  }
+  return p;
+}
+export function categoryRating(p, tcKey) {
+  const cat = categoryForTimeControl(tcKey);
+  if (!cat) return null;
+  ensureRatings(p);
+  return p.ratings[cat];
+}
+// Deltas de rating de um par (brancas/pretas) para um resultado, com o
+// K de cada lado: 1-0, 0-1 ou empate. É a mesma conta do Elo global,
+// por isso serve também para o rating da categoria.
+export function ratingDeltas(result, ratingW, ratingB, kW, kB) {
+  if (result === "1/2-1/2") {
+    const { da, db } = eloDrawDelta(ratingW, ratingB, kW, kB);
+    return { white: da, black: db };
+  }
+  if (result === "1-0") return { white: eloDelta(ratingW, ratingB, kW), black: eloLoss(ratingB, ratingW, kB) };
+  return { white: eloLoss(ratingW, ratingB, kW), black: eloDelta(ratingB, ratingW, kB) };
+}
+// Variantes (Lote A): Padrão, Chess960 e Australiana já existiam;
+// 3-Check e Rei do Centro (King of the Hill) são novas. O chess.js
+// não suporta estas duas — a lógica de fim é nossa, por cima dele
+// (ver variantWin, chamada a cada lance em /api/move e no bot).
+export const VARIANTS = {
+  padrao: "Padrão",
+  chess960: "Chess960",
+  australiana: "Australiana",
+  "3check": "3-Check",
+  koth: "Rei do Centro",
+};
+export function variantRuleText(variant) {
+  if (variant === "3check") return "3-Check: vence quem der xeque 3 vezes.";
+  if (variant === "koth") return "Rei do Centro: vence quem levar o rei a d4, d5, e4 ou e5.";
+  if (variant === "chess960") return "Chess960: posição inicial sorteada.";
+  if (variant === "australiana") return "Australiana: peças capturadas vão para o bolso e podem ser largadas numa casa vazia.";
+  return "";
+}
+// Casa do rei de uma cor num FEN (ex.: "e1"), ou null.
+export function kingSquare(fen, color) {
+  const target = color === "w" ? "K" : "k";
+  const rows = String(fen).split(" ")[0].split("/");
+  for (let r = 0; r < 8; r++) {
+    let c = 0;
+    for (const ch of rows[r]) {
+      if (/\d/.test(ch)) { c += +ch; continue; }
+      if (ch === target) return "abcdefgh"[c] + (8 - r);
+      c++;
+    }
+  }
+  return null;
+}
+const KOTH_SQUARES = new Set(["d4", "d5", "e4", "e5"]);
+// Vitória de variante após um lance: recebe o FEN depois do lance, a
+// cor de quem jogou e os xeques dados até aqui ({white, black}).
+// Devolve {result, reason, checks}: result é "1-0"/"0-1" quando a
+// variante termina a partida, ou null quando continua (checks traz a
+// contagem atualizada). 3-Check: cada lance que deixa o rei adversário
+// em xeque conta 1; ao 3º xeque, quem deu o xeque vence. Rei do
+// Centro: o rei de quem jogou chegou a d4, d5, e4 ou e5.
+export function variantWin(variant, fen, moverColor, checks) {
+  const counts = { white: checks?.white || 0, black: checks?.black || 0 };
+  if (variant === "3check") {
+    let chess;
+    try { chess = new Chess(fen); } catch { return { result: null, reason: null, checks: counts }; }
+    if (chess.isCheck()) {
+      const key = moverColor === "w" ? "white" : "black";
+      counts[key]++;
+      if (counts[key] >= 3) return { result: moverColor === "w" ? "1-0" : "0-1", reason: "three-check", checks: counts };
+    }
+    return { result: null, reason: null, checks: counts };
+  }
+  if (variant === "koth") {
+    const sq = kingSquare(fen, moverColor);
+    if (sq && KOTH_SQUARES.has(sq)) return { result: moverColor === "w" ? "1-0" : "0-1", reason: "king-of-the-hill", checks: counts };
+    return { result: null, reason: null, checks: counts };
+  }
+  return { result: null, reason: null, checks: counts };
+}
 const HONOR_TITLES = [
   { abbr: "XGM", name: "Xeque Grande Mestre", min: 2500 },
   { abbr: "XMI", name: "Xeque Mestre Internacional", min: 2400 },
@@ -74,6 +176,7 @@ function normalizeDb() {
   for (const k of ["players","queue","games","puzzleSolves","tournaments","recoveryCodes","linkedAccounts","personalPuzzles","challenges","botGames","chatMessages"]) if (!Array.isArray(db[k])) db[k] = [];
   if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
   if (!Number.isInteger(db.nextChatMessageId)) db.nextChatMessageId = db.chatMessages.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
+  for (const p of db.players || []) ensureRatings(p);
 }
 try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
 normalizeDb();
@@ -242,18 +345,42 @@ function applyResult(game, result, reason, clocks) {
   const white = playerById(game.whiteId), black = playerById(game.blackId);
   if (!white || !black) return game;
   const whiteBefore = white.rating, blackBefore = black.rating;
+  game.whiteEloBefore = whiteBefore; game.blackEloBefore = blackBefore;
+  // Partida casual (sem Elo): não mexe em nenhum Elo, não conta
+  // vitória/empate/derrota e não entra no ranking — só fica marcada
+  // como casual no histórico. O torneio continua a somar os pontos.
+  if (game.casual) {
+    game.whiteDelta = 0; game.blackDelta = 0;
+    game.whiteCatDelta = 0; game.blackCatDelta = 0;
+    if (game.tournamentId) updateTournamentAfterGame(game);
+    save();
+    return game;
+  }
   const kWhite = eloK(white.rating, white.wins + white.draws + white.losses);
   const kBlack = eloK(black.rating, black.wins + black.draws + black.losses);
-  game.whiteEloBefore = whiteBefore; game.blackEloBefore = blackBefore;
-  if (result === "1/2-1/2") {
-    const { da, db: d2 } = eloDrawDelta(white.rating, black.rating, kWhite, kBlack);
-    white.rating += da; white.draws++; black.rating += d2; black.draws++;
-  } else {
-    const winner = result === "1-0" ? white : black, loser = result === "1-0" ? black : white;
-    const winnerBefore = result === "1-0" ? whiteBefore : blackBefore, loserBefore = result === "1-0" ? blackBefore : whiteBefore;
-    const kWinner = result === "1-0" ? kWhite : kBlack, kLoser = result === "1-0" ? kBlack : kWhite;
-    winner.rating += eloDelta(winnerBefore, loserBefore, kWinner); winner.wins++;
-    loser.rating = Math.max(100, loser.rating + eloLoss(loserBefore, winnerBefore, kLoser)); loser.losses++;
+  const gd = ratingDeltas(result, white.rating, black.rating, kWhite, kBlack);
+  white.rating = result === "1-0" || result === "1/2-1/2" ? white.rating + gd.white : Math.max(100, white.rating + gd.white);
+  black.rating = result === "0-1" || result === "1/2-1/2" ? black.rating + gd.black : Math.max(100, black.rating + gd.black);
+  if (result === "1/2-1/2") { white.draws++; black.draws++; }
+  else if (result === "1-0") { white.wins++; black.losses++; }
+  else { black.wins++; white.losses++; }
+  // Rating da categoria (Bullet/Blitz/Rápidas/Clássico): a mesma regra
+  // K da FIDE, mas com o rating e o número de partidas DA CATEGORIA.
+  // "Sem relógio" não tem categoria: só o Elo global muda.
+  const cat = categoryForTimeControl(game.timeControl);
+  game.whiteCatDelta = null; game.blackCatDelta = null;
+  game.whiteCatRatingBefore = null; game.blackCatRatingBefore = null;
+  if (cat) {
+    ensureRatings(white); ensureRatings(black);
+    const wCatBefore = white.ratings[cat], bCatBefore = black.ratings[cat];
+    const kCatW = eloK(wCatBefore, white.ratingGames[cat]);
+    const kCatB = eloK(bCatBefore, black.ratingGames[cat]);
+    const cd = ratingDeltas(result, wCatBefore, bCatBefore, kCatW, kCatB);
+    white.ratings[cat] = result === "1-0" || result === "1/2-1/2" ? wCatBefore + cd.white : Math.max(100, wCatBefore + cd.white);
+    black.ratings[cat] = result === "0-1" || result === "1/2-1/2" ? bCatBefore + cd.black : Math.max(100, bCatBefore + cd.black);
+    white.ratingGames[cat]++; black.ratingGames[cat]++;
+    game.whiteCatDelta = white.ratings[cat] - wCatBefore; game.blackCatDelta = black.ratings[cat] - bCatBefore;
+    game.whiteCatRatingBefore = wCatBefore; game.blackCatRatingBefore = bCatBefore;
   }
   white.updatedAt = now; black.updatedAt = now;
   // Delta real aplicado (depois do piso de 100): branco e preto somam o que
@@ -319,7 +446,7 @@ function newGame(whiteId, blackId, tcKey, opts = {}, state = db) {
   const tc = TIME_CONTROLS[tcKey] || TIME_CONTROLS["5+0"];
   const now = Date.now();
   const fen = opts.variant === "chess960" ? random960Fen() : new Chess().fen();
-  return { id: state.nextGameId++, whiteId, blackId, timeControl: tcKey, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, initialFen: fen, createdAt: now, updatedAt: now };
+  return { id: state.nextGameId++, whiteId, blackId, timeControl: tcKey, category: categoryForTimeControl(tcKey), casual: !!opts.casual, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteCatDelta: null, blackCatDelta: null, whiteCatRatingBefore: null, blackCatRatingBefore: null, checks: { white: 0, black: 0 }, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, initialFen: fen, createdAt: now, updatedAt: now };
 }
 function playerByIdIn(state, id) { return state.players.find((p) => p.id === id) || null; }
 // FENs da partida lance a lance (posição inicial + depois de cada
@@ -350,9 +477,11 @@ function toGameState(gameIn, me) {
   const { fens, lastMove } = gameFens(game.initialFen || new Chess().fen(), moves);
   return {
     id: game.id, fen: game.fen, moves, fens, lastMove, status: game.status,
-    result: game.result, endReason: game.endReason, timeControl: game.timeControl, variant: game.variant || "padrao",
+    result: game.result, endReason: game.endReason, timeControl: game.timeControl, category: game.category ?? categoryForTimeControl(game.timeControl), casual: !!game.casual, variant: game.variant || "padrao", variantRule: variantRuleText(game.variant || "padrao"), checks: game.checks || { white: 0, black: 0 },
     whiteDelta: game.whiteDelta ?? null, blackDelta: game.blackDelta ?? null,
     whiteEloBefore: game.whiteEloBefore ?? null, blackEloBefore: game.blackEloBefore ?? null,
+    whiteCatDelta: game.whiteCatDelta ?? null, blackCatDelta: game.blackCatDelta ?? null,
+    whiteCatRatingBefore: game.whiteCatRatingBefore ?? null, blackCatRatingBefore: game.blackCatRatingBefore ?? null,
     incrementMs: game.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
     turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor, pockets: game.pockets || { white: [], black: [] },
     drawOfferForMe: game.drawOfferBy != null && me != null && game.drawOfferBy !== me.id,
@@ -363,7 +492,7 @@ function toGameState(gameIn, me) {
     createdAt: new Date(game.createdAt).toISOString(),
   };
 }
-const pubPlayer = (p) => ({ id: p.id, name: p.name, country: p.country, rating: p.rating, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name, p.founder) });
+const pubPlayer = (p) => { ensureRatings(p); return { id: p.id, name: p.name, country: p.country, rating: p.rating, ratings: { ...p.ratings }, ratingGames: { ...p.ratingGames }, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name, p.founder) }; };
 
 // ---------- Treino ----------
 const PUZZLES = [
@@ -537,7 +666,7 @@ function startTournamentRound(t, state = db) {
   t.currentRound = (t.currentRound || 0) + 1;
   t.pairings = pairs.map(([a, b]) => ({ whiteId: a.id, blackId: b.id, gameId: null }));
   for (const p of t.pairings) {
-    const g = newGame(p.whiteId, p.blackId, t.timeControl, { tournamentId: t.id, round: t.currentRound }, state);
+    const g = newGame(p.whiteId, p.blackId, t.timeControl, { tournamentId: t.id, round: t.currentRound, variant: t.variant }, state);
     state.games.push(g); p.gameId = g.id;
     t.history = t.history || {};
     (t.history[p.whiteId] = t.history[p.whiteId] || []).push(p.blackId);
@@ -768,7 +897,7 @@ function pruneChallenges() {
 }
 function pubChallenge(c) {
   const from = playerById(c.fromId), to = playerById(c.toId);
-  return { id: c.id, fromId: c.fromId, fromName: from?.name ?? "?", fromRating: from?.rating ?? 1200, toId: c.toId, toName: to?.name ?? "?", toRating: to?.rating ?? 1200, timeControl: c.timeControl, variant: c.variant, status: c.status, createdAt: c.createdAt, expiresAt: c.expiresAt };
+  return { id: c.id, fromId: c.fromId, fromName: from?.name ?? "?", fromRating: from?.rating ?? 1200, toId: c.toId, toName: to?.name ?? "?", toRating: to?.rating ?? 1200, timeControl: c.timeControl, variant: c.variant, casual: !!c.casual, status: c.status, createdAt: c.createdAt, expiresAt: c.expiresAt };
 }
 function challengesFor(me) {
   pruneChallenges();
@@ -777,6 +906,17 @@ function challengesFor(me) {
     incoming: pending.filter((c) => c.toId === me.id).map(pubChallenge),
     outgoing: pending.filter((c) => c.fromId === me.id).map(pubChallenge),
   };
+}
+// Emparelhamento da fila: entre quem espera, o adversário é o de
+// rating da categoria mais próximo do meu. Em empate, o que espera há
+// mais tempo (a lista já vem por ordem de chegada).
+export function pickQueueOpponent(waiting, myRating) {
+  let best = null, bestDiff = Infinity;
+  for (const w of waiting) {
+    const d = Math.abs((w.rating ?? 1200) - myRating);
+    if (d < bestDiff) { bestDiff = d; best = w; }
+  }
+  return best;
 }
 function hasActiveGame(playerId) {
   return db.games.some((g) => g.status === "active" && (g.whiteId === playerId || g.blackId === playerId));
@@ -879,6 +1019,141 @@ export async function stockfishBestMove(fen, { skill = 20, depth = 12, timeoutMs
   sfQueue = run.catch(() => {});
   return run;
 }
+// Avaliação do Stockfish para uma posição: melhor lance (UCI) e
+// avaliação em centipawns do ponto de vista das brancas (+ = melhor
+// para as brancas). "score mate N" vira ±(100000 - 10·|N|), para o
+// mate pesar como vitória certa sem rebentar a escala. Vai na mesma
+// fila do stockfishBestMove (o motor é single-threaded).
+export async function stockfishEval(fen, { skill = 20, depth = 12, timeoutMs = 15000 } = {}) {
+  const { lines, send } = await sfLoadEngine();
+  const task = async () => {
+    lines.length = 0;
+    send(`setoption name Skill Level value ${skill}`);
+    send(`position fen ${fen}`);
+    send(`go depth ${depth}`);
+    const best = await new Promise((resolve, reject) => {
+      const t0 = Date.now();
+      const iv = setInterval(() => {
+        const line = lines.find((l) => l.startsWith("bestmove"));
+        if (line) { clearInterval(iv); resolve(line); }
+        else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); try { send("stop"); } catch {} reject(new Error("Stockfish demorou demais")); }
+      }, 25);
+    });
+    // A última linha info da profundidade pedida (ou, sem ela, a última
+    // linha info com avaliação que houver).
+    const infos = lines.filter((l) => l.startsWith("info ") && l.includes(" score "));
+    const atDepth = infos.filter((l) => l.includes(` depth ${depth} `));
+    const info = atDepth[atDepth.length - 1] || infos[infos.length - 1];
+    // A avaliação UCI é do ponto de vista de quem joga: com as pretas
+    // a jogar, o sinal é ao contrário — converte-se sempre para o
+    // ponto de vista das brancas, senão a perda de cada lance alterna
+    // de sinal e a precisão sai ao contrário.
+    const turn = String(fen).split(" ")[1] === "b" ? "b" : "w";
+    let cpSide = 0, mateSide = null;
+    if (info) {
+      const m = info.match(/ score (cp|mate) (-?\d+)/);
+      if (m) {
+        if (m[1] === "mate") { mateSide = +m[2]; cpSide = (mateSide > 0 ? 1 : -1) * (100000 - 10 * Math.abs(mateSide)); }
+        else cpSide = +m[2];
+      }
+    }
+    const cp = turn === "b" ? -cpSide : cpSide;
+    const mate = mateSide == null ? null : (turn === "b" ? -mateSide : mateSide);
+    const bm = best.match(/^bestmove\s+([a-h][1-8])([a-h][1-8])([qrbn])?/);
+    return { cp, mate, bestMoveUci: bm ? bm[1] + bm[2] + (bm[3] || "") : null, bestMove: bm ? { from: bm[1], to: bm[2], promotion: bm[3] || undefined } : null };
+  };
+  const run = sfQueue.then(task);
+  sfQueue = run.catch(() => {});
+  return run;
+}
+// Probabilidade de vitória (%) a partir da avaliação em centipawns
+// (do ponto de vista das brancas), pela curva logística do Lichess.
+export function winProbCp(cp) {
+  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
+}
+// Classificação do lance pela perda de probabilidade de vitória (pp),
+// como o Lichess: imprecisão ≥5pp, erro ≥10pp, erro grave ≥15pp.
+// Quem joga o melhor lance é "best"; abaixo de 5pp é "good".
+export function classifyWpLoss(wpLoss, isBest) {
+  if (isBest) return { key: "best", label: "Melhor lance" };
+  if (wpLoss < 5) return { key: "good", label: "Bom" };
+  if (wpLoss < 10) return { key: "inaccuracy", label: "Imprecisão" };
+  if (wpLoss < 15) return { key: "mistake", label: "Erro" };
+  return { key: "blunder", label: "Erro grave" };
+}
+// Precisão de 0 a 100 pela perda média de avaliação (cp) por lance:
+// perder em média 0 cp = 100%; 50 cp = 50%; 150 cp = 25%.
+export function accuracyFromCpLoss(avgCpLoss) {
+  if (avgCpLoss <= 0) return 100;
+  return Math.max(0, Math.min(100, Math.round(100 / (1 + avgCpLoss / 50))));
+}
+// Melhor lance pela avaliação leve (fallback): o lance que deixa a
+// melhor avaliação para quem joga, a 1 lance. Serve quando o Stockfish
+// falha — a análise continua, só com o motor leve.
+export function lightBestMove(fen) {
+  let chess;
+  try { chess = new Chess(fen); } catch { return null; }
+  const side = chess.turn();
+  let best = null, bestScore = side === "w" ? -Infinity : Infinity;
+  for (const m of chess.moves({ verbose: true })) {
+    const c = new Chess(fen);
+    c.move(m);
+    const e = evaluateFen(c.fen());
+    if (side === "w" ? e > bestScore : e < bestScore) { bestScore = e; best = m; }
+  }
+  return best ? { from: best.from, to: best.to, promotion: best.promotion || undefined, san: best.san } : null;
+}
+// Análise com o Stockfish de verdade (profundidade ~12): uma avaliação
+// por posição (posição inicial + depois de cada lance), por isso a
+// perda de cada lance é a diferença entre o melhor lance da posição
+// e a posição que o lance jogado deixou. A classificação é pela perda
+// de probabilidade de vitória; a precisão, pela perda média em cp.
+export async function analyzeGameStockfish(initialFen, sans, { depth = 12, skill = 20, timeoutMs = 15000 } = {}) {
+  const chess = new Chess(initialFen);
+  const fens = [initialFen];
+  const playedSans = [];
+  for (const san of sans) {
+    try { const m = chess.move(san); playedSans.push(m.san); fens.push(chess.fen()); }
+    catch { break; }
+  }
+  const evals = [];
+  for (const fen of fens) evals.push(await stockfishEval(fen, { skill, depth, timeoutMs }));
+  const moves = [];
+  const whiteLosses = [], blackLosses = [];
+  for (let i = 0; i < playedSans.length; i++) {
+    const before = new Chess(fens[i]);
+    const side = before.turn();
+    const played = new Chess(fens[i]);
+    const pm = played.move(playedSans[i]);
+    const bestCp = evals[i].cp; // avaliação do melhor lance, p.v. brancas
+    const playedCp = evals[i + 1].cp; // avaliação após o lance jogado
+    const lossCp = Math.max(0, side === "w" ? bestCp - playedCp : playedCp - bestCp);
+    const wpBefore = side === "w" ? winProbCp(bestCp) : 100 - winProbCp(bestCp);
+    const wpAfter = side === "w" ? winProbCp(playedCp) : 100 - winProbCp(playedCp);
+    const wpLoss = Math.max(0, wpBefore - wpAfter);
+    const bestUci = evals[i].bestMoveUci;
+    const playedUci = pm.from + pm.to + (pm.promotion || "");
+    const isBest = !!bestUci && bestUci.slice(0, 4) === playedUci.slice(0, 4);
+    const c = classifyWpLoss(isBest ? 0 : wpLoss, isBest);
+    let bestSan = null;
+    if (evals[i].bestMove) {
+      try { const bc = new Chess(fens[i]); bestSan = bc.move({ from: evals[i].bestMove.from, to: evals[i].bestMove.to, promotion: evals[i].bestMove.promotion || "q" }).san; } catch { bestSan = null; }
+    }
+    (side === "w" ? whiteLosses : blackLosses).push(Math.min(lossCp, 1000));
+    moves.push({ san: playedSans[i], color: side, evalCp: playedCp, lossCp: Math.min(lossCp, 1000), wpLoss: Math.round(wpLoss * 10) / 10, classification: c.key, label: c.label, fen: fens[i + 1], bestMove: bestSan, bestMoveUci: bestUci });
+  }
+  const avg = (l) => (l.length ? l.reduce((a, b) => a + b, 0) / l.length : null);
+  const countFor = (idxs) => { const r = { best: 0, good: 0, inaccuracy: 0, mistake: 0, blunder: 0 }; for (const i of idxs) r[moves[i].classification]++; return r; };
+  const whiteIdx = moves.map((m, i) => (m.color === "w" ? i : -1)).filter((i) => i >= 0);
+  const blackIdx = moves.map((m, i) => (m.color === "b" ? i : -1)).filter((i) => i >= 0);
+  const wAvg = avg(whiteLosses), bAvg = avg(blackLosses);
+  return { engine: "stockfish", depth, moves, initialFen, initialEval: evals[0].cp, whiteAccuracy: wAvg == null ? null : accuracyFromCpLoss(wAvg), blackAccuracy: bAvg == null ? null : accuracyFromCpLoss(bAvg), whiteCounts: countFor(whiteIdx), blackCounts: countFor(blackIdx) };
+}
+// Cache da análise por partida (em memória): a mesma partida com os
+// mesmos lances não é analisada duas vezes. A chave inclui o motor e
+// a profundidade, para não misturar análises diferentes.
+const analysisCache = new Map();
+export function analysisCacheKey(kind, id, sans, depth, engine) { return `${kind}:${id}:${depth}:${engine}:${sans.length}:${sans.join(",")}`; }
 // Gancho só para testes: desliga/liga o Stockfish para provar o fallback.
 export function disableStockfishForTest() { sfDisabled = true; }
 export function enableStockfishForTest() { sfDisabled = false; }
@@ -940,10 +1215,10 @@ function toBotState(bg, me) {
   const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: me?.rating ?? 1200, title: me ? titleFor(me.rating, me.name, me.founder) : null };
   const bot = { id: 0, name: botName, country: "", rating: 1200, title: null };
   const botMoves = parseMoves(bg.moves);
-  const { fens: botFens, lastMove: botLastMove } = gameFens(new Chess().fen(), botMoves);
+  const { fens: botFens, lastMove: botLastMove } = gameFens(bg.initialFen || new Chess().fen(), botMoves);
   return {
     id: bg.id, kind: "bot", fen: bg.fen, moves: botMoves, fens: botFens, lastMove: botLastMove, status: bg.status,
-    result: bg.result, endReason: bg.endReason, timeControl: bg.timeControl, variant: "padrao",
+    result: bg.result, endReason: bg.endReason, timeControl: bg.timeControl, variant: bg.variant || "padrao", variantRule: variantRuleText(bg.variant || "padrao"), checks: bg.checks || { white: 0, black: 0 }, casual: true,
     incrementMs: bg.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
     turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor: bg.playerColor, level: bg.level, levelLabel: BOT_LEVELS[bg.level]?.label || "Médio",
     pockets: { white: [], black: [] }, drawOfferForMe: false, iOfferedDraw: false,
@@ -966,6 +1241,12 @@ function botApplyMove(bg, move) {
     blackMs: bg.timeControl === "none" ? null : (moverColor === "b" ? Math.max(0, clocks.blackMs + bg.incrementMs) : clocks.blackMs),
     turnStartedAt: now, updatedAt: now,
   });
+  // Vitória de variante (3-Check / Rei do Centro), por cima do chess.js.
+  if (bg.variant === "3check" || bg.variant === "koth") {
+    const vw = variantWin(bg.variant, chess.fen(), moverColor, bg.checks || { white: 0, black: 0 });
+    bg.checks = vw.checks;
+    if (vw.result) { bg.status = "finished"; bg.result = vw.result; bg.endReason = vw.reason; return played; }
+  }
   const over = botGameOver(chess, moverColor);
   if (over) { bg.status = "finished"; bg.result = over.result; bg.endReason = over.reason; }
   return played;
@@ -1185,6 +1466,7 @@ const routes = {
     // qualquer jogador — mesmo com nome de fundador. O fundador só volta a
     // ter 2500 Elo e XGM pelo botão "Restaurar fundador" no Perfil.
     const p = { id: db.nextPlayerId++, viewerKey: `guest:${body.guestId || "g-" + newToken().slice(0, 12)}`, name, country: String(body.country || "").slice(0, 56), rating: 1200, founder: false, wins: 0, losses: 0, draws: 0, passwordSalt: salt, passwordHash: hash, createdAt: now, updatedAt: now };
+    ensureRatings(p);
     db.players.push(p);
     const token = newToken(); db.sessions[token] = p.id; save();
     return { profile: pubPlayer(p), token };
@@ -1290,6 +1572,7 @@ const routes = {
     if (p) { p.name = name.trim(); p.country = String(country).slice(0, 56); p.updatedAt = now; }
     else {
       p = { id: db.nextPlayerId++, viewerKey: `guest:${guestId}`, name: name.trim(), country: String(country).slice(0, 56), rating: 1200, founder: false, wins: 0, losses: 0, draws: 0, createdAt: now, updatedAt: now };
+      ensureRatings(p);
       db.players.push(p);
     }
     save();
@@ -1310,33 +1593,52 @@ const routes = {
     const live = db.games.filter((g) => g.status === "active").sort((a, b) => b.id - a.id).slice(0, 12);
     const nameOf = (id) => playerById(id)?.name ?? "Oponente";
     const recent = me ? db.games.filter((g) => g.status === "finished" && (g.whiteId === me.id || g.blackId === me.id)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8) : [];
-    const leaders = [...db.players].sort((a, b) => b.rating - a.rating || a.id - b.id).slice(0, 20);
+    // Ranking por ritmo: Global (Elo global) + um por categoria. Cada
+    // aba ordena pelo rating dessa categoria; o campo `rating` da aba é
+    // o rating da categoria, e os títulos continuam pelo Elo global.
+    const boardFor = (cat) => [...db.players]
+      .sort((a, b) => ((cat === "global" ? b.rating : (ensureRatings(b).ratings[cat] ?? 1200)) - (cat === "global" ? a.rating : (ensureRatings(a).ratings[cat] ?? 1200))) || a.id - b.id)
+      .slice(0, 20)
+      .map((p) => { const online = isOnline(p.id, now); const pub = pubPlayer(p); return { ...pub, rating: cat === "global" ? p.rating : (p.ratings[cat] ?? 1200), online, currentRhythm: online ? currentRhythmFor(p.id, now) : null }; });
+    const leaderboards = { global: boardFor("global") };
+    for (const cat of RATING_CATEGORIES) leaderboards[cat] = boardFor(cat);
     return {
-      myStatus, myGameId, myTimeControl, waitingCount: db.queue.length,
+      myStatus, myGameId, myTimeControl, myCasual: me ? (db.queue.find((e) => e.playerId === me.id)?.casual ?? null) : null, myVariant: me ? (db.queue.find((e) => e.playerId === me.id)?.variant ?? null) : null, waitingCount: db.queue.length,
       onlineCount: online.players, onlineGuests: online.guests,
       challenges: me ? challengesFor(me) : { incoming: [], outgoing: [] },
       timeControls: Object.entries(TIME_CONTROLS).map(([k, v]) => ({ key: k, label: v.label })),
-      liveGames: live.map((g) => ({ id: g.id, whiteName: nameOf(g.whiteId), blackName: nameOf(g.blackId), timeControl: g.timeControl, variant: g.variant, moveCount: parseMoves(g.moves).length })),
-      myRecent: recent.map((g) => { const myColor = g.whiteId === me.id ? "w" : "b"; const delta = myColor === "w" ? g.whiteDelta : g.blackDelta; const before = myColor === "w" ? g.whiteEloBefore : g.blackEloBefore; return { id: g.id, opponentName: nameOf(g.whiteId === me.id ? g.blackId : g.whiteId), myColor, result: g.result, endReason: g.endReason, timeControl: g.timeControl, delta: delta ?? null, eloBefore: before ?? null, eloAfter: delta == null || before == null ? null : before + delta, finishedAt: new Date(g.updatedAt).toISOString() }; }),
-      leaderboard: leaders.map((p) => { const online = isOnline(p.id, now); return { ...pubPlayer(p), online, currentRhythm: online ? currentRhythmFor(p.id, now) : null }; }),
+      variants: Object.entries(VARIANTS).map(([key, label]) => ({ key, label })),
+      liveGames: live.map((g) => ({ id: g.id, whiteName: nameOf(g.whiteId), blackName: nameOf(g.blackId), timeControl: g.timeControl, variant: g.variant, casual: !!g.casual, moveCount: parseMoves(g.moves).length })),
+      myRecent: recent.map((g) => { const myColor = g.whiteId === me.id ? "w" : "b"; const delta = myColor === "w" ? g.whiteDelta : g.blackDelta; const before = myColor === "w" ? g.whiteEloBefore : g.blackEloBefore; return { id: g.id, opponentName: nameOf(g.whiteId === me.id ? g.blackId : g.whiteId), myColor, result: g.result, endReason: g.endReason, timeControl: g.timeControl, variant: g.variant || "padrao", casual: !!g.casual, delta: delta ?? null, eloBefore: before ?? null, eloAfter: delta == null || before == null ? null : before + delta, finishedAt: new Date(g.updatedAt).toISOString() }; }),
+      leaderboard: leaderboards.global,
+      leaderboards,
     };
   },
   "POST /api/queue": async ({ body, headers }) => {
     const me = requireAuth({ body, headers });
     const tc = TIME_CONTROLS[body.timeControl];
     if (!tc) err("Ritmo inválido.");
+    const variant = body.variant || "padrao";
+    if (!VARIANTS[variant]) err("Variante inválida.");
+    const casual = body.casual === true || body.casual === "true";
     const active = db.games.find((g) => g.status === "active" && (g.whiteId === me.id || g.blackId === me.id));
     if (active) return { status: "matched", gameId: active.id };
     db.queue = db.queue.filter((e) => e.playerId !== me.id);
-    const waiting = db.queue.filter((e) => e.timeControl === body.timeControl && e.playerId !== me.id).sort((a, b) => a.createdAt - b.createdAt)[0];
-    if (waiting) {
-      db.queue = db.queue.filter((e) => e.id !== waiting.id);
+    // Emparelhamento pelo rating da categoria: entre quem espera no
+    // mesmo ritmo, variante e modo (casual ou valendo Elo), casa com o
+    // rating da categoria mais próximo do meu (sem relógio não tem
+    // categoria — aí vale o Elo global).
+    const waiting = db.queue.filter((e) => e.timeControl === body.timeControl && (e.variant || "padrao") === variant && !!e.casual === casual && e.playerId !== me.id);
+    const myRating = categoryRating(me, body.timeControl) ?? me.rating;
+    const pick = pickQueueOpponent(waiting.map((e) => ({ ...e, rating: categoryRating(playerById(e.playerId), body.timeControl) ?? playerById(e.playerId)?.rating ?? 1200 })), myRating);
+    if (pick) {
+      db.queue = db.queue.filter((e) => e.id !== pick.id);
       const iAmWhite = Math.random() < 0.5;
-      const game = newGame(iAmWhite ? me.id : waiting.playerId, iAmWhite ? waiting.playerId : me.id, body.timeControl, { variant: body.variant || "padrao" });
+      const game = newGame(iAmWhite ? me.id : pick.playerId, iAmWhite ? pick.playerId : me.id, body.timeControl, { variant, casual });
       db.games.push(game); save(); broadcastGame(game);
       return { status: "matched", gameId: game.id };
     }
-    db.queue.push({ id: db.nextQueueId++, playerId: me.id, timeControl: body.timeControl, createdAt: Date.now() });
+    db.queue.push({ id: db.nextQueueId++, playerId: me.id, timeControl: body.timeControl, variant, casual, createdAt: Date.now() });
     save();
     return { status: "queued", gameId: null };
   },
@@ -1356,14 +1658,15 @@ const routes = {
     if (!target) err("Jogador não encontrado. Confira o nome de usuário.", 404);
     if (target.id === me.id) err("Você não pode desafiar a si mesmo.");
     if (!TIME_CONTROLS[body.timeControl]) err("Ritmo inválido.");
-    if (!["padrao", "chess960", "australiana"].includes(body.variant || "padrao")) err("Variante inválida.");
+    if (!VARIANTS[body.variant || "padrao"]) err("Variante inválida.");
+    const casual = body.casual === true || body.casual === "true";
     if (hasActiveGame(me.id)) err("Você já está numa partida. Termine-a antes de desafiar alguém.");
     if (hasActiveGame(target.id)) err(`${target.name} já está numa partida. Tente de novo depois.`);
     pruneChallenges();
     // Um desafio pendente por par: o novo substitui o antigo.
     db.challenges = db.challenges.filter((c) => !(c.status === "pending" && c.fromId === me.id && c.toId === target.id));
     const now = Date.now();
-    const c = { id: db.nextChallengeId++, fromId: me.id, toId: target.id, timeControl: body.timeControl, variant: body.variant || "padrao", status: "pending", createdAt: now, expiresAt: now + CHALLENGE_TTL_MS };
+    const c = { id: db.nextChallengeId++, fromId: me.id, toId: target.id, timeControl: body.timeControl, variant: body.variant || "padrao", casual, status: "pending", createdAt: now, expiresAt: now + CHALLENGE_TTL_MS };
     db.challenges.push(c); save();
     return { challenge: pubChallenge(c) };
   },
@@ -1378,7 +1681,7 @@ const routes = {
     if (!challenger) { c.status = "expired"; save(); err("O desafiante não existe mais."); }
     if (hasActiveGame(me.id) || hasActiveGame(challenger.id)) err("Um dos dois já está numa partida.");
     // Quem desafia joga de brancas.
-    const game = newGame(challenger.id, me.id, c.timeControl, { variant: c.variant });
+    const game = newGame(challenger.id, me.id, c.timeControl, { variant: c.variant, casual: c.casual });
     db.games.push(game);
     c.status = "accepted"; save(); broadcastGame(game);
     return { status: "accepted", gameId: game.id };
@@ -1424,12 +1727,14 @@ const routes = {
     if (!actor.me && !actor.guestId) err("Faça login ou jogue sem cadastro.", 401);
     const me = actor.me;
     const level = BOT_LEVELS[body.level] ? body.level : "medio";
+    const variant = VARIANTS[body.variant || "padrao"] ? (body.variant || "padrao") : "padrao";
     let playerColor = body.color === "b" ? "b" : body.color === "w" ? "w" : (Math.random() < 0.5 ? "w" : "b");
     const tcKey = body.timeControl === "none" || !body.timeControl ? "none" : body.timeControl;
     if (tcKey !== "none" && !TIME_CONTROLS[tcKey]) err("Ritmo inválido.");
     const tc = tcKey === "none" ? null : TIME_CONTROLS[tcKey];
     const now = Date.now();
-    const bg = { id: db.nextBotGameId++, playerId: me?.id ?? null, guestId: me ? null : actor.guestId, level, playerColor, timeControl: tcKey, initialMs: tc?.initialMs ?? null, incrementMs: tc?.incrementMs ?? 0, fen: new Chess().fen(), moves: "[]", status: "active", result: null, endReason: null, whiteMs: tc?.initialMs ?? null, blackMs: tc?.initialMs ?? null, turnStartedAt: now, createdAt: now, updatedAt: now };
+    const startFen = variant === "chess960" ? random960Fen() : new Chess().fen();
+    const bg = { id: db.nextBotGameId++, playerId: me?.id ?? null, guestId: me ? null : actor.guestId, level, playerColor, timeControl: tcKey, variant, initialFen: startFen, checks: { white: 0, black: 0 }, initialMs: tc?.initialMs ?? null, incrementMs: tc?.incrementMs ?? 0, fen: startFen, moves: "[]", status: "active", result: null, endReason: null, whiteMs: tc?.initialMs ?? null, blackMs: tc?.initialMs ?? null, turnStartedAt: now, createdAt: now, updatedAt: now };
     db.botGames.push(bg);
     // Se o computador é brancas, ele joga primeiro.
     if (playerColor === "b") {
@@ -1546,6 +1851,12 @@ const routes = {
       pocket.splice(pocket.indexOf(piece), 1);
       const remaining = game.timeControl === "none" ? null : myClock + game.incrementMs;
       Object.assign(game, { fen: newFen, moves: JSON.stringify([...moves, `${piece.toUpperCase()}@${body.to}`]), whiteMs: myColor === "w" ? remaining : clocks.whiteMs, blackMs: myColor === "b" ? remaining : clocks.blackMs, turnStartedAt: now, drawOfferBy: null, updatedAt: now });
+      // Largar peça também pode dar xeque (3-Check conta-o).
+      if (game.variant === "3check") {
+        const vw = variantWin("3check", newFen, myColor, game.checks || { white: 0, black: 0 });
+        game.checks = vw.checks;
+        if (vw.result) applyResult(game, vw.result, vw.reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
+      }
       save(); broadcastGame(game);
       return { game: toGameState(game, me) };
     }
@@ -1564,7 +1875,14 @@ const routes = {
       blackMs: myColor === "b" ? remaining : clocks.blackMs,
       turnStartedAt: now, drawOfferBy: null, updatedAt: now,
     });
-    if (chess.isGameOver()) {
+    // Vitória de variante primeiro: o 3º xeque ou o rei no centro
+    // ganham logo, mesmo que a posição também fosse mate/afogamento.
+    if (game.variant === "3check" || game.variant === "koth") {
+      const vw = variantWin(game.variant, chess.fen(), myColor, game.checks || { white: 0, black: 0 });
+      game.checks = vw.checks;
+      if (vw.result) applyResult(game, vw.result, vw.reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
+    }
+    if (game.status === "active" && chess.isGameOver()) {
       let result, reason;
       if (chess.isCheckmate()) { result = myColor === "w" ? "1-0" : "0-1"; reason = "checkmate"; }
       else if (chess.isStalemate()) { result = "1/2-1/2"; reason = "stalemate"; }
@@ -1617,7 +1935,7 @@ const routes = {
     if (game.rematchGameId) return { game: toGameState(game, me) };
     const now = Date.now();
     if (game.rematchOfferBy != null && game.rematchOfferBy !== me.id) {
-      const ng = newGame(game.blackId, game.whiteId, game.timeControl, { variant: game.variant });
+      const ng = newGame(game.blackId, game.whiteId, game.timeControl, { variant: game.variant, casual: game.casual });
       db.games.push(ng);
       game.rematchGameId = ng.id; game.rematchOfferBy = null; game.updatedAt = now;
       save(); broadcastGame(ng);
@@ -1650,7 +1968,7 @@ const routes = {
     const spots = Math.min(16, Math.max(4, Number(body.spots || 8)));
     if (!["suico", "mata-mata", "round-robin", "arena"].includes(body.format)) err("Formato inválido.");
     if (!TIME_CONTROLS[body.timeControl]) err("Ritmo inválido.");
-    if (!["padrao", "chess960", "australiana"].includes(body.variant || "padrao")) err("Variante inválida.");
+    if (!VARIANTS[body.variant || "padrao"]) err("Variante inválida.");
     const t = { id: db.nextTournamentId++, name: String(body.name || "Torneio Xeque Global").slice(0, 60), format: body.format, variant: body.variant || "padrao", timeControl: body.timeControl, spots, players: [me.id], creatorId: me.id, status: "inscricoes", standings: { [me.id]: 0 }, history: {}, currentRound: 0, pairings: [], championId: null, createdAt: Date.now(), startsAt: null, endsAt: null, durationMs: body.format === "arena" ? ARENA_DURATION_MS : null, paused: {}, arenaStats: {} };
     db.tournaments.push(t); save();
     return { tournament: t };
@@ -1731,6 +2049,57 @@ const routes = {
     const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
     const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
     return { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: "Análise leve (material + posição, 1 lance + capturas), sem motor externo — uma estimativa, não uma análise de mestre." };
+  },
+  // --- Análise com Stockfish real (Lote A) ---
+  // POST /api/analyze {gameId | botGameId, depth?}: analisa a partida
+  // com o Stockfish 16 (profundidade 12 por omissão) — avaliação por
+  // lance, melhor lance por posição, precisão % por jogador e
+  // classificação pela perda de probabilidade de vitória (imprecisão
+  // ≥5pp, erro ≥10pp, erro grave ≥15pp, como o Lichess). Se o
+  // Stockfish falhar, volta a análise leve com o melhor lance leve.
+  // A análise fica em cache por partida (mesmos lances = mesma
+  // análise, sem analisar duas vezes).
+  "POST /api/analyze": async ({ body }) => {
+    let game = null, botGame = null, kind = "online";
+    if (body.botGameId) { botGame = db.botGames.find((x) => x.id === Number(body.botGameId)); if (!botGame) err("Partida não encontrada.", 404); kind = "bot"; }
+    else { game = db.games.find((g) => g.id === Number(body.gameId)); if (!game) err("Partida não encontrada.", 404); }
+    const target = game || botGame;
+    const sans = parseMoves(target.moves);
+    const initialFen = game?.initialFen || botGame?.initialFen || new Chess().fen();
+    const depth = Math.min(16, Math.max(4, Number(body.depth || 12)));
+    const forceLight = body.engine === "light";
+    // A cache é por motor: com o Stockfish desligado ou forçado o
+    // fallback leve, a análise leve em cache vale; com ele ligado, vale
+    // a do Stockfish. Sem isto, o fallback devolveria a análise
+    // Stockfish guardada.
+    const cached = analysisCache.get(analysisCacheKey(kind, target.id, sans, depth, (sfDisabled || forceLight) ? "light" : "stockfish"));
+    if (cached) return cached;
+    let a = null;
+    if (!sfDisabled && !forceLight) {
+      try { a = await analyzeGameStockfish(initialFen, sans, { depth }); }
+      catch { a = null; }
+    }
+    if (!a) {
+      // Fallback leve: a análise leve de sempre + o melhor lance leve
+      // por posição, para o painel continuar a mostrar o melhor lance.
+      const light = analyzeGame(initialFen, sans);
+      const { fens: beforeFens } = gameFens(initialFen, sans);
+      a = {
+        ...light, engine: "light", depth,
+        moves: light.moves.map((m, i) => {
+          const bm = lightBestMove(beforeFens[i]);
+          return { ...m, wpLoss: null, bestMove: bm?.san ?? null, bestMoveUci: bm ? bm.from + bm.to + (bm.promotion || "") : null };
+        }),
+      };
+    }
+    const nameOf = (id) => playerById(id)?.name ?? "?";
+    const ratingOf = (id) => playerById(id)?.rating ?? 1200;
+    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
+    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
+    const out = { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: a.engine === "stockfish" ? `Análise Stockfish 16 (profundidade ${depth}) — melhor lance e avaliação por posição.` : "Stockfish indisponível — análise leve (material + posição), com o melhor lance leve." };
+    analysisCache.set(analysisCacheKey(kind, target.id, sans, depth, a.engine), out);
+    if (analysisCache.size > 50) { const first = analysisCache.keys().next().value; analysisCache.delete(first); }
+    return out;
   },
   // --- Ao Vivo ---
   "GET /api/live": async ({ q, headers }) => {

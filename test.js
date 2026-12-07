@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages } from "./server.js";
 import { Chess } from "chess.js";
 import fs from "node:fs";
 import WebSocket from "ws";
@@ -952,6 +952,170 @@ try {
   check("som: toca quando chega um lance novo (do jogador, do oponente ou do computador)", home.includes("lastHeardMoves") && home.includes("playMoveSound(game.moves[game.moves.length-1])"));
   // O script inteiro da página tem de continuar com sintaxe válida depois
   // das mudanças (validação sem executar o código).
+
+  // ===== LOTE A =====
+  // Ratings por ritmo: categoria por ritmo, deltas por par, contas
+  // existentes com 1200 em cada categoria.
+  check("ritmo: categoria do ritmo (Bullet 1+0/2+1, Blitz 3+0/3+2/5+0/5+3, Rápidas 10+5/15+10, Clássico 30+20/60+30, sem relógio sem categoria)", categoryForTimeControl("1+0") === "bullet" && categoryForTimeControl("2+1") === "bullet" && categoryForTimeControl("3+0") === "blitz" && categoryForTimeControl("5+3") === "blitz" && categoryForTimeControl("10+5") === "rapidas" && categoryForTimeControl("15+10") === "rapidas" && categoryForTimeControl("30+20") === "classico" && categoryForTimeControl("60+30") === "classico" && categoryForTimeControl("none") === null);
+  check("ritmo: ratingDeltas — vitória 1500x1500 dá +20/-20, empate entre iguais dá 0/0", ratingDeltas("1-0", 1500, 1500, 40, 40).white === 20 && ratingDeltas("1-0", 1500, 1500, 40, 40).black === -20 && ratingDeltas("1/2-1/2", 1500, 1500, 40, 40).white === 0 && ratingDeltas("0-1", 1500, 1500, 40, 40).white === -20);
+  // 3-Check e Rei do Centro (funções puras, por cima do chess.js).
+  check("variante: kingSquare acha o rei (e1 brancas, e8 pretas)", kingSquare(START_FEN, "w") === "e1" && kingSquare(START_FEN, "b") === "e8");
+  const chkFen1 = "3Qk3/8/8/8/8/8/8/4K3 b - - 0 1"; // dama branca em d8 dá xeque no rei e8
+  check("variante: 3-Check — o 3º xeque vence (1-0, three-check)", variantWin("3check", chkFen1, "w", { white: 2, black: 0 }).result === "1-0" && variantWin("3check", chkFen1, "w", { white: 2, black: 0 }).reason === "three-check");
+  check("variante: 3-Check — o 2º xeque conta mas não vence (checks.white=2)", variantWin("3check", chkFen1, "w", { white: 1, black: 0 }).result === null && variantWin("3check", chkFen1, "w", { white: 1, black: 0 }).checks.white === 2);
+  check("variante: 3-Check — lance sem xeque não conta nem vence", variantWin("3check", START_FEN, "w", { white: 2, black: 1 }).result === null && variantWin("3check", START_FEN, "w", { white: 2, black: 1 }).checks.white === 2);
+  const kothFenWin = "8/8/8/8/4K3/8/8/4k3 b - - 0 1"; // rei branco em e4
+  const kothFenNo = "8/8/8/8/8/4K3/8/4k3 b - - 0 1"; // rei branco em e3
+  check("variante: Rei do Centro — rei branco em e4 vence (1-0, king-of-the-hill)", variantWin("koth", kothFenWin, "w", { white: 0, black: 0 }).result === "1-0" && variantWin("koth", kothFenWin, "w", { white: 0, black: 0 }).reason === "king-of-the-hill");
+  check("variante: Rei do Centro — rei branco em e3 não vence", variantWin("koth", kothFenNo, "w", { white: 0, black: 0 }).result === null);
+  check("variante: Rei do Centro — rei preto em d5 vence para as pretas (0-1)", variantWin("koth", "8/8/8/3k4/8/8/8/4K3 w - - 0 1", "b", { white: 0, black: 0 }).result === "0-1");
+  // Emparelhamento da fila pelo rating da categoria (função pura).
+  check("fila: emparelha com o rating da categoria mais próximo", pickQueueOpponent([{ playerId: 1, rating: 1500 }, { playerId: 2, rating: 1250 }, { playerId: 3, rating: 900 }], 1200).playerId === 2 && pickQueueOpponent([{ playerId: 1, rating: 1500 }, { playerId: 2, rating: 1250 }], 1400).playerId === 1 && pickQueueOpponent([], 1200) === null);
+  // Análise Stockfish: probabilidade de vitória e classificação por pp.
+  check("análise SF: probabilidade de vitória — 0 cp é 50%, +1000 cp quase 100%, -1000 cp quase 0%", Math.abs(winProbCp(0) - 50) < 0.01 && winProbCp(1000) > 97 && winProbCp(-1000) < 3);
+  check("análise SF: classificação por perda de pp (melhor/bom <5/imprecisão ≥5/erro ≥10/erro grave ≥15)", classifyWpLoss(0, true).key === "best" && classifyWpLoss(3, false).key === "good" && classifyWpLoss(5, false).key === "inaccuracy" && classifyWpLoss(10, false).key === "mistake" && classifyWpLoss(15, false).key === "blunder" && classifyWpLoss(40, false).key === "blunder");
+  check("análise SF: melhor lance leve — mate do pastor é Qxf7# e dama pendurada é Txd8+", lightBestMove(scholarFen)?.san === "Qxf7#" && lightBestMove(hangingFen)?.san === "Rxd8+");
+  check("análise: chave de cache difere por motor e por profundidade", analysisCacheKey("online", 1, ["e4"], 12, "stockfish") !== analysisCacheKey("online", 1, ["e4"], 12, "light") && analysisCacheKey("online", 1, ["e4"], 12, "stockfish") !== analysisCacheKey("online", 1, ["e4"], 8, "stockfish"));
+  const sfEv = await stockfishEval(START_FEN, { depth: 6 });
+  check("Stockfish: avaliação da posição inicial ~0 com melhor lance legal", Math.abs(sfEv.cp) < 100 && !!sfEv.bestMoveUci && legalUci(START_FEN, sfEv.bestMove), `cp=${sfEv.cp} melhor=${sfEv.bestMoveUci}`);
+  const sfScholar = await analyzeGameStockfish(START_FEN, ["e4", "e5", "Qh5", "Nc6", "Bc4", "Nf6", "Qxf7#"], { depth: 6 });
+  check("análise SF: mate do pastor — 7 lances, Nf6 é erro grave (o melhor era g6 ou Qe7, a defender f7) e Qxf7# é o melhor lance", sfScholar.engine === "stockfish" && sfScholar.moves.length === 7 && sfScholar.moves[5].classification === "blunder" && ["g6", "Qe7"].includes(sfScholar.moves[5].bestMove) && sfScholar.moves[6].classification === "best", `Nf6=${sfScholar.moves[5].classification} melhor=${sfScholar.moves[5].bestMove}`);
+  check("análise SF: mate do pastor — brancas com precisão claramente maior que as pretas", sfScholar.whiteAccuracy >= 60 && sfScholar.whiteAccuracy > sfScholar.blackAccuracy && sfScholar.blackAccuracy < 50, `brancas=${sfScholar.whiteAccuracy}% pretas=${sfScholar.blackAccuracy}%`);
+  check("análise SF: cada lance traz avaliação, melhor lance (SAN e UCI) e perda em pp", sfScholar.moves.every((m) => typeof m.evalCp === "number" && typeof m.bestMove === "string" && typeof m.bestMoveUci === "string" && typeof m.wpLoss === "number"));
+
+  // Ratings por ritmo ao vivo: Blitz 3+0 mexe no Blitz e no global,
+  // não no Bullet; Bullet 1+0 mexe no Bullet, não no Blitz.
+  const cU1 = "CatA" + tag, cU2 = "CatB" + tag;
+  const cR1 = await post("/api/register", { username: cU1, password: "senha123" });
+  const cT1 = cR1.token;
+  const cR2 = await post("/api/register", { username: cU2, password: "senha123" });
+  const cT2 = cR2.token;
+  const cMe0 = (await api("/api/me", { token: cT1 })).profile;
+  check("ritmo: conta nova começa com 1200 em cada categoria (Bullet/Blitz/Rápidas/Clássico)", cMe0.ratings?.bullet === 1200 && cMe0.ratings?.blitz === 1200 && cMe0.ratings?.rapidas === 1200 && cMe0.ratings?.classico === 1200, `ratings=${JSON.stringify(cMe0.ratings)}`);
+  const cCh1 = await post("/api/challenge", { username: cU2, timeControl: "3+0", variant: "padrao" }, cT1);
+  const cAcc1 = await post("/api/challenge/respond", { challengeId: cCh1.challenge.id, accept: true }, cT2);
+  const cG1 = (await api(`/api/game?id=${cAcc1.gameId}`, { token: cT1 })).game;
+  check("ritmo: partida Blitz 3+0 tem categoria blitz e não é casual", cG1.category === "blitz" && cG1.casual === false, `categoria=${cG1.category}`);
+  const cRes1 = await post("/api/resign", { gameId: cAcc1.gameId }, cT1);
+  check("ritmo: fim da partida guarda o delta da categoria (brancas -20, pretas +20 no Blitz)", cRes1.game.whiteCatDelta === -20 && cRes1.game.blackCatDelta === 20 && cRes1.game.whiteCatRatingBefore === 1200, `catDelta=${cRes1.game.whiteCatDelta}/${cRes1.game.blackCatDelta}`);
+  const cMe1 = (await api("/api/me", { token: cT1 })).profile;
+  const cMe2 = (await api("/api/me", { token: cT2 })).profile;
+  check("ritmo: Blitz 3+0 — perdedor cai no Blitz (1180) e no global (1180), Bullet fica 1200", cMe1.ratings.blitz === 1180 && cMe1.rating === 1180 && cMe1.ratings.bullet === 1200 && cMe2.ratings.blitz === 1220 && cMe2.rating === 1220, `A blitz=${cMe1.ratings.blitz} bullet=${cMe1.ratings.bullet} · B blitz=${cMe2.ratings.blitz}`);
+  const cLb = await api("/api/lobby", { token: cT1 });
+  check("ritmo: ranking tem abas por ritmo (Global, Bullet, Blitz, Rápidas, Clássico)", !!cLb.leaderboards && !!cLb.leaderboards.global && !!cLb.leaderboards.bullet && !!cLb.leaderboards.blitz && !!cLb.leaderboards.rapidas && !!cLb.leaderboards.classico, `abas=${Object.keys(cLb.leaderboards || {}).join(",")}`);
+  check("ritmo: aba Blitz mostra o rating Blitz (1220) e a aba Global mostra o Elo global (1220); o Bullet fica 1200", cLb.leaderboards.blitz.find((p) => p.name === cU2)?.rating === 1220 && cLb.leaderboards.global.find((p) => p.name === cU2)?.rating === 1220 && cMe2.ratings.bullet === 1200, `blitz=${cLb.leaderboards.blitz.find((p) => p.name === cU2)?.rating} bullet=${cMe2.ratings.bullet}`);
+  check("variantes: /api/lobby lista as 5 variantes (inclui 3-Check e Rei do Centro)", Array.isArray(cLb.variants) && cLb.variants.some((v) => v.key === "3check") && cLb.variants.some((v) => v.key === "koth") && cLb.variants.length === 5, `variantes=${(cLb.variants || []).map((v) => v.key).join(",")}`);
+  const cCh2 = await post("/api/challenge", { username: cU1, timeControl: "1+0", variant: "padrao" }, cT2);
+  const cAcc2 = await post("/api/challenge/respond", { challengeId: cCh2.challenge.id, accept: true }, cT1);
+  await post("/api/resign", { gameId: cAcc2.gameId }, cT2);
+  const cMe1b = (await api("/api/me", { token: cT1 })).profile;
+  const cMe2b = (await api("/api/me", { token: cT2 })).profile;
+  check("ritmo: Bullet 1+0 — vencedor sobe no Bullet (1220) e o Blitz não muda (1180/1220)", cMe1b.ratings.bullet === 1220 && cMe1b.ratings.blitz === 1180 && cMe2b.ratings.bullet === 1180 && cMe2b.ratings.blitz === 1220, `A bullet=${cMe1b.ratings.bullet} blitz=${cMe1b.ratings.blitz} · B bullet=${cMe2b.ratings.bullet}`);
+
+  // Partida casual na fila: não mexe em Elo nenhum nem em V/D, e fica
+  // marcada como casual no histórico.
+  const cEloA = (await api("/api/me", { token: cT1 })).profile, cEloB = (await api("/api/me", { token: cT2 })).profile;
+  const cQ1 = await post("/api/queue", { timeControl: "5+0", casual: true }, cT1);
+  check("casual: jogador 1 entra na fila casual", cQ1.status === "queued");
+  const cQ2 = await post("/api/queue", { timeControl: "5+0", casual: true }, cT2);
+  check("casual: fila casual casa a partida", cQ2.status === "matched" && cQ2.gameId, `jogo=${cQ2.gameId}`);
+  const cG2 = (await api(`/api/game?id=${cQ2.gameId}`, { token: cT1 })).game;
+  check("casual: partida da fila casual é marcada casual e mostra a regra (sem Elo)", cG2.casual === true && cG2.category === "blitz", `casual=${cG2.casual}`);
+  const cRes2 = await post("/api/resign", { gameId: cQ2.gameId }, cT2);
+  check("casual: desistência na partida casual não muda o Elo (delta 0)", cRes2.game.whiteDelta === 0 && cRes2.game.blackDelta === 0 && cRes2.game.whiteCatDelta === 0, `delta=${cRes2.game.whiteDelta}/${cRes2.game.blackDelta}`);
+  const cEloA2 = (await api("/api/me", { token: cT1 })).profile, cEloB2 = (await api("/api/me", { token: cT2 })).profile;
+  check("casual: após a partida casual, Elo global e por ritmo não mudam para ninguém", cEloA2.rating === cEloA.rating && cEloA2.ratings.blitz === cEloA.ratings.blitz && cEloB2.rating === cEloB.rating && cEloB2.ratings.blitz === cEloB.ratings.blitz, `A ${cEloA.rating}→${cEloA2.rating} · B ${cEloB.rating}→${cEloB2.rating}`);
+  check("casual: após a partida casual, vitórias/derrotas não mudam", cEloA2.wins === cEloA.wins && cEloA2.losses === cEloA.losses && cEloB2.wins === cEloB.wins && cEloB2.losses === cEloB.losses, `A ${cEloA.wins}V/${cEloA.losses}D → ${cEloA2.wins}V/${cEloA2.losses}D`);
+  const cLb2 = await api("/api/lobby", { token: cT1 });
+  check("casual: partidas recentes marcam a partida como casual", cLb2.myRecent.find((x) => x.id === cQ2.gameId)?.casual === true, `casual=${cLb2.myRecent.find((x) => x.id === cQ2.gameId)?.casual}`);
+  // Fila casual não casa com fila valendo Elo (nem o contrário).
+  const cQ3 = await post("/api/queue", { timeControl: "5+0" }, cT1);
+  const cQ4 = await post("/api/queue", { timeControl: "5+0", casual: true }, cT2);
+  check("casual: fila valendo Elo não casa com fila casual (os dois ficam à espera)", cQ3.status === "queued" && cQ4.status === "queued");
+  await post("/api/leave-queue", {}, cT1);
+  await post("/api/leave-queue", {}, cT2);
+  // Desafio direto casual.
+  const cChC = await post("/api/challenge", { username: cU2, timeControl: "3+2", variant: "padrao", casual: true }, cT1);
+  check("casual: desafio direto casual é criado como casual", cChC.challenge?.casual === true);
+  const cAccC = await post("/api/challenge/respond", { challengeId: cChC.challenge.id, accept: true }, cT2);
+  const cGC = (await api(`/api/game?id=${cAccC.gameId}`, { token: cT1 })).game;
+  check("casual: partida do desafio casual nasce casual", cGC.casual === true);
+  await post("/api/resign", { gameId: cAccC.gameId }, cT1);
+  const cEloA3 = (await api("/api/me", { token: cT1 })).profile;
+  check("casual: desafio casual terminado não muda o Elo", cEloA3.rating === cEloA2.rating && cEloA3.ratings.blitz === cEloA2.ratings.blitz, `Elo=${cEloA3.rating}`);
+
+  // 3-Check ao vivo: as pretas dão 3 xeques (Qh4+, Qe4+, Qxe2+) e vencem.
+  const kU1 = "ChkA" + tag, kU2 = "ChkB" + tag;
+  const kR1 = await post("/api/register", { username: kU1, password: "senha123" });
+  const kT1 = kR1.token;
+  const kR2 = await post("/api/register", { username: kU2, password: "senha123" });
+  const kT2 = kR2.token;
+  const kCh = await post("/api/challenge", { username: kU2, timeControl: "3+2", variant: "3check" }, kT1);
+  const kAcc = await post("/api/challenge/respond", { challengeId: kCh.challenge.id, accept: true }, kT2);
+  const kG0 = (await api(`/api/game?id=${kAcc.gameId}`, { token: kT1 })).game;
+  check("3-Check: partida criada com a variante e a regra na tela", kG0.variant === "3check" && (kG0.variantRule || "").includes("3 vezes"), `regra=${kG0.variantRule}`);
+  await post("/api/move", { gameId: kAcc.gameId, from: "f2", to: "f3" }, kT1);
+  await post("/api/move", { gameId: kAcc.gameId, from: "e7", to: "e5" }, kT2);
+  await post("/api/move", { gameId: kAcc.gameId, from: "e1", to: "f2" }, kT1);
+  const kChk1 = await post("/api/move", { gameId: kAcc.gameId, from: "d8", to: "h4" }, kT2);
+  check("3-Check: 1º xeque (Qh4+) conta 1 xeque para as pretas e a partida continua", kChk1.game.status === "active" && kChk1.game.inCheck === true && kChk1.game.checks?.black === 1 && kChk1.game.checks?.white === 0, `xeques=${JSON.stringify(kChk1.game.checks)}`);
+  await post("/api/move", { gameId: kAcc.gameId, from: "f2", to: "e3" }, kT1);
+  const kChk2 = await post("/api/move", { gameId: kAcc.gameId, from: "h4", to: "e4" }, kT2);
+  check("3-Check: 2º xeque (Qe4+) conta 2 xeques para as pretas", kChk2.game.status === "active" && kChk2.game.checks?.black === 2, `xeques=${JSON.stringify(kChk2.game.checks)}`);
+  await post("/api/move", { gameId: kAcc.gameId, from: "e3", to: "f2" }, kT1);
+  const kChk3 = await post("/api/move", { gameId: kAcc.gameId, from: "e4", to: "e2" }, kT2);
+  check("3-Check: 3º xeque (Qxe2+) vence a partida para as pretas (0-1, three-check)", kChk3.game.status === "finished" && kChk3.game.result === "0-1" && kChk3.game.endReason === "three-check" && kChk3.game.checks?.black === 3, `resultado=${kChk3.game.result} motivo=${kChk3.game.endReason}`);
+  // Rei do Centro ao vivo: as brancas levam o rei a e4 e vencem.
+  const oU1 = "KotA" + tag, oU2 = "KotB" + tag;
+  const oR1 = await post("/api/register", { username: oU1, password: "senha123" });
+  const oT1 = oR1.token;
+  const oR2 = await post("/api/register", { username: oU2, password: "senha123" });
+  const oT2 = oR2.token;
+  const oCh = await post("/api/challenge", { username: oU2, timeControl: "3+2", variant: "koth" }, oT1);
+  const oAcc = await post("/api/challenge/respond", { challengeId: oCh.challenge.id, accept: true }, oT2);
+  const oG0 = (await api(`/api/game?id=${oAcc.gameId}`, { token: oT1 })).game;
+  check("Rei do Centro: partida criada com a variante e a regra na tela", oG0.variant === "koth" && (oG0.variantRule || "").includes("d4, d5, e4 ou e5"), `regra=${oG0.variantRule}`);
+  await post("/api/move", { gameId: oAcc.gameId, from: "d2", to: "d4" }, oT1);
+  await post("/api/move", { gameId: oAcc.gameId, from: "d7", to: "d6" }, oT2);
+  await post("/api/move", { gameId: oAcc.gameId, from: "e1", to: "d2" }, oT1);
+  await post("/api/move", { gameId: oAcc.gameId, from: "e7", to: "e6" }, oT2);
+  await post("/api/move", { gameId: oAcc.gameId, from: "d2", to: "d3" }, oT1);
+  await post("/api/move", { gameId: oAcc.gameId, from: "f8", to: "e7" }, oT2);
+  const oWin = await post("/api/move", { gameId: oAcc.gameId, from: "d3", to: "e4" }, oT1);
+  check("Rei do Centro: rei branco em e4 vence a partida (1-0, king-of-the-hill)", oWin.game.status === "finished" && oWin.game.result === "1-0" && oWin.game.endReason === "king-of-the-hill", `resultado=${oWin.game.result} motivo=${oWin.game.endReason}`);
+  // Variantes nos torneios e no jogo contra o computador.
+  const vTour = await post("/api/tournaments", { name: "Teste 3-Check", format: "suico", variant: "3check", timeControl: "3+2", spots: 4 }, kT1);
+  check("variantes: torneio 3-Check é criado", !!vTour.tournament?.id && vTour.tournament.variant === "3check");
+  const vTourBad = await post("/api/tournaments", { name: "Teste Inválido", format: "suico", variant: "antichess", timeControl: "3+2", spots: 4 }, kT1).then(() => false).catch(() => true);
+  check("variantes: torneio com variante inválida é recusado", vTourBad);
+  const vBot = await post("/api/bot/new", { level: "facil", color: "w", variant: "3check", timeControl: "none" }, kT1);
+  check("variantes: jogo contra o computador 3-Check nasce com a variante e a regra", vBot.botGame?.variant === "3check" && (vBot.botGame?.variantRule || "").includes("3 vezes"), `regra=${vBot.botGame?.variantRule}`);
+  const vBot2 = await post("/api/bot/move", { botGameId: vBot.botGame.id, from: "e2", to: "e4" }, kT1);
+  check("variantes: jogo contra o computador 3-Check continua após e2-e4 (computador responde)", vBot2.botGame.moves.length === 2 && vBot2.botGame.status === "active");
+  const vBotK = await post("/api/bot/new", { level: "facil", color: "w", variant: "koth", timeControl: "none" }, kT1);
+  check("variantes: jogo contra o computador Rei do Centro nasce com a variante", vBotK.botGame?.variant === "koth" && (vBotK.botGame?.variantRule || "").includes("d4, d5, e4 ou e5"));
+
+  // POST /api/analyze (Stockfish real) na partida do mate do pastor.
+  const anSF = await post("/api/analyze", { gameId: anGameId, depth: 6 });
+  check("análise SF: POST /api/analyze devolve Stockfish com 7 lances e melhor lance por posição", anSF.engine === "stockfish" && anSF.moves.length === 7 && anSF.moves.every((m) => typeof m.bestMove === "string" && typeof m.bestMoveUci === "string"), `motor=${anSF.engine} lances=${anSF.moves.length}`);
+  check("análise SF: Nf6 é erro grave (o melhor era g6 ou Qe7) e Qxf7# é o melhor lance", anSF.moves[5].classification === "blunder" && ["g6", "Qe7"].includes(anSF.moves[5].bestMove) && anSF.moves[6].classification === "best", `Nf6=${anSF.moves[5].classification} melhor=${anSF.moves[5].bestMove}`);
+  check("análise SF: precisão das brancas maior que a das pretas (Stockfish)", anSF.whiteAccuracy > anSF.blackAccuracy, `brancas=${anSF.whiteAccuracy}% pretas=${anSF.blackAccuracy}%`);
+  const anSF2 = await post("/api/analyze", { gameId: anGameId, depth: 6 });
+  check("análise SF: segunda análise da mesma partida usa o cache (mesmo resultado, sem reanalisar)", anSF2.engine === "stockfish" && anSF2.moves.length === 7 && anSF2.moves[5].bestMove === anSF.moves[5].bestMove && anSF2.moves[5].classification === anSF.moves[5].classification);
+  const anBotSF = await post("/api/analyze", { botGameId: anBot.botGame.id, depth: 6 });
+  check("análise SF: jogo contra o computador também é analisado com Stockfish", anBotSF.kind === "bot" && anBotSF.engine === "stockfish" && anBotSF.moves.length === 2);
+  // Fallback leve quando o Stockfish falha: continua com melhor lance.
+  // O teste pede engine=light por HTTP — o disableStockfishForTest só
+  // vale no processo local do teste, e o servidor é outro processo.
+  const anLight = await post("/api/analyze", { gameId: anGameId, depth: 6, engine: "light" });
+  check("análise: sem Stockfish, POST /api/analyze volta a análise leve com melhor lance", anLight.engine === "light" && anLight.moves.length === 7 && anLight.moves[6].bestMove === "Qxf7#", `motor=${anLight.engine} melhor=${anLight.moves[6].bestMove}`);
+  const anLight2 = await post("/api/analyze", { gameId: anGameId, depth: 6, engine: "light" });
+  check("análise: a análise leve também fica em cache por partida", anLight2.engine === "light" && anLight2.moves.length === 7 && anLight2.moves[6].bestMove === "Qxf7#");
+  const homeA = await fetch(BASE + "/").then((r) => r.text());
+  check("lote A: página tem opção casual na fila e no desafio, variantes 3-Check/Rei do Centro e abas de ranking por ritmo", homeA.includes('id="casualChk"') && homeA.includes('id="chCasual"') && homeA.includes("Partida casual (sem Elo)") && homeA.includes("3-Check") && homeA.includes("Rei do Centro") && homeA.includes("data-rank-cat=") && homeA.includes("'bullet','Bullet'") && homeA.includes("'blitz','Blitz'") && homeA.includes("'rapidas','Rápidas'") && homeA.includes("'classico','Clássico'"));
+  check("lote A: página mostra a regra da variante e os xeques na partida, e o seletor de variante no computador", homeA.includes("variantRule") && homeA.includes("Xeques — Brancas") && homeA.includes('id="botVar"'));
+  check("lote A: painel de análise tem melhor lance, gráfico de avaliação e Aprender com os erros", homeA.includes("melhor lance:") && homeA.includes("eval-chart") && homeA.includes("Gráfico de avaliação") && homeA.includes("Aprender com os erros") && homeA.includes("learnBtn") && homeA.includes("Tente de novo"));
+
   const scriptMatch = home.match(/<script>([\s\S]*)<\/script>/);
   let scriptOk = false; try { new Function(scriptMatch[1]); scriptOk = true; } catch (e) { scriptOk = false; }
   check("página: o script do jogo tem sintaxe válida (validação sem executar)", scriptOk);
