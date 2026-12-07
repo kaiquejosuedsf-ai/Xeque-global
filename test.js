@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages, PUZZLES, validatePuzzleSolution, playPuzzleMove, rushPointsForSolve, streakDifficulty, coordinatesScore, createTrainingSession, finishTrainingSession, trainingSessionPublic, endgameStatusAfterMove, RUSH_DURATION_MS, RUSH_MAX_MISTAKES, ENDGAME_MAX_MOVES, COORDINATES_DURATIONS, ENDGAME_TYPES, pruneOldTournaments, TOURNAMENT_CLEANUP_MS } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, bestRating, migrateLegacyRatings, titleFor, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages, PUZZLES, validatePuzzleSolution, playPuzzleMove, rushPointsForSolve, streakDifficulty, coordinatesScore, createTrainingSession, finishTrainingSession, trainingSessionPublic, endgameStatusAfterMove, RUSH_DURATION_MS, RUSH_MAX_MISTAKES, ENDGAME_MAX_MOVES, COORDINATES_DURATIONS, ENDGAME_TYPES, pruneOldTournaments, TOURNAMENT_CLEANUP_MS } from "./server.js";
 import { Chess } from "chess.js";
 import fs from "node:fs";
 import WebSocket from "ws";
@@ -189,7 +189,7 @@ try {
   // (Elo, vitórias/empates/derrotas e delta), não só na memória — o
   // data.json lido de novo é o que um servidor reiniciado carregaria.
   const dResW = diskPlayer(lbWhite.name), dResB = diskPlayer(lbBlack.name), dgRes = diskGame(gameId);
-  check("ranking salvo: após a desistência, o disco tem o mesmo Elo e V/D do ranking", dResW?.rating === lbWhite.rating && dResW?.wins === lbWhite.wins && dResB?.rating === lbBlack.rating && dResB?.losses === lbBlack.losses, `disco ${dResW?.rating} ${dResW?.wins}V · ${dResB?.rating} ${dResB?.losses}D`);
+  check("ranking salvo: após a desistência, o disco tem o mesmo Elo Blitz e V/D do ranking", dResW?.ratings?.blitz === lbWhite.rating && dResW?.wins === lbWhite.wins && dResB?.ratings?.blitz === lbBlack.rating && dResB?.losses === lbBlack.losses, `disco blitz ${dResW?.ratings?.blitz} ${dResW?.wins}V · ${dResB?.ratings?.blitz} ${dResB?.losses}D`);
   check("ranking salvo: após a desistência, o disco tem o delta de Elo guardado na partida", dgRes?.status === "finished" && dgRes?.whiteDelta === res.game.whiteDelta && dgRes?.blackDelta === res.game.blackDelta, `whiteDelta=${dgRes?.whiteDelta} blackDelta=${dgRes?.blackDelta}`);
   const eloBeforeDouble = (await api("/api/lobby", { token: t1 })).leaderboard.find((p) => p.name === u1)?.rating;
   const resignAgain = await post("/api/resign", { gameId }, blackToken).then(() => false).catch(() => true);
@@ -285,10 +285,10 @@ try {
   await post("/api/move", { gameId: accM.gameId, from: "g2", to: "g4" }, t1);
   const mateRes = await post("/api/move", { gameId: accM.gameId, from: "d8", to: "h4" }, t2);
   check("xeque-mate encerra a partida (mate do louco, pretas vencem)", mateRes.game.status === "finished" && mateRes.game.result === "0-1" && mateRes.game.endReason === "checkmate", `resultado=${mateRes.game.result} motivo=${mateRes.game.endReason}`);
-  const expWin = eloDelta(mateB.rating, mateW.rating, eloK(mateB.rating, mateB.wins + mateB.draws + mateB.losses));
-  const expLoss = eloLoss(mateW.rating, mateB.rating, eloK(mateW.rating, mateW.wins + mateW.draws + mateW.losses));
+  const expWin = eloDelta(mateB.ratings.blitz, mateW.ratings.blitz, eloK(mateB.ratings.blitz, mateB.ratingGames.blitz));
+  const expLoss = eloLoss(mateW.ratings.blitz, mateB.ratings.blitz, eloK(mateW.ratings.blitz, mateW.ratingGames.blitz));
   const dMateW = diskPlayer(u1), dMateB = diskPlayer(u2), dgMate = diskGame(accM.gameId);
-  check("ranking salvo: após o xeque-mate, o disco tem o Elo novo e 1D/1V de cada lado", dMateW?.rating === mateW.rating + expLoss && dMateW?.losses === mateW.losses + 1 && dMateB?.rating === mateB.rating + expWin && dMateB?.wins === mateB.wins + 1, `disco ${u1}=${dMateW?.rating} ${dMateW?.losses}D · ${u2}=${dMateB?.rating} ${dMateB?.wins}V`);
+  check("ranking salvo: após o xeque-mate, o disco tem o Elo Blitz novo e 1D/1V de cada lado", dMateW?.ratings?.blitz === mateW.ratings.blitz + expLoss && dMateW?.losses === mateW.losses + 1 && dMateB?.ratings?.blitz === mateB.ratings.blitz + expWin && dMateB?.wins === mateB.wins + 1, `disco blitz ${u1}=${dMateW?.ratings?.blitz} ${dMateW?.losses}D · ${u2}=${dMateB?.ratings?.blitz} ${dMateB?.wins}V`);
   check("ranking salvo: após o xeque-mate, o disco tem o delta guardado na partida", dgMate?.status === "finished" && dgMate?.endReason === "checkmate" && dgMate?.whiteDelta === expLoss && dgMate?.blackDelta === expWin, `whiteDelta=${dgMate?.whiteDelta} blackDelta=${dgMate?.blackDelta}`);
 
   // Xeque e xeque-mate no estado da partida: é a partir destes campos
@@ -332,7 +332,7 @@ try {
   const timeoutGame = (await api(`/api/game?id=${accT.gameId}`, { token: t3 })).game;
   check("fim por tempo: a bandeira das pretas cai e as brancas vencem (descoberto ao ler a partida)", timeoutGame.status === "finished" && timeoutGame.result === "1-0" && timeoutGame.endReason === "timeout", `resultado=${timeoutGame.result} motivo=${timeoutGame.endReason}`);
   const dT3 = diskPlayer(u3), dT4 = diskPlayer(u4), dgT = diskGame(accT.gameId);
-  check("ranking salvo: após o fim por tempo, o disco tem o Elo novo (1220/1180) e 1V/1D", dT3?.rating === 1220 && dT3?.wins === 1 && dT4?.rating === 1180 && dT4?.losses === 1, `disco ${u3}=${dT3?.rating} ${dT3?.wins}V · ${u4}=${dT4?.rating} ${dT4?.losses}D`);
+  check("ranking salvo: após o fim por tempo, o disco tem o Elo Bullet novo (1220/1180) e 1V/1D", dT3?.ratings?.bullet === 1220 && dT3?.wins === 1 && dT4?.ratings?.bullet === 1180 && dT4?.losses === 1, `disco bullet ${u3}=${dT3?.ratings?.bullet} ${dT3?.wins}V · ${u4}=${dT4?.ratings?.bullet} ${dT4?.losses}D`);
   check("ranking salvo: após o fim por tempo, o disco tem o delta guardado na partida", dgT?.status === "finished" && dgT?.endReason === "timeout" && dgT?.whiteDelta === 20 && dgT?.blackDelta === -20, `whiteDelta=${dgT?.whiteDelta} blackDelta=${dgT?.blackDelta}`);
   const lbTimeout = await api("/api/me", { token: t3 });
   const lbTimeout4 = await api("/api/me", { token: t4 });
@@ -367,6 +367,8 @@ try {
   // a partida nasce sem relógio e nenhum lance sofre bandeira de tempo.
   const lobbyTc = await api("/api/lobby", { token: t1 });
   check("sem relógio: 'Sem relógio' aparece na lista de ritmos", lobbyTc.timeControls.some((t) => t.key === "none" && t.label === "Sem relógio"));
+  const noneBefore1 = (await api("/api/me", { token: t1 })).profile;
+  const noneBefore2 = (await api("/api/me", { token: t2 })).profile;
   const nq1 = await post("/api/queue", { timeControl: "none" }, t1);
   check("jogador 1 entra na fila sem relógio", nq1.status === "queued");
   const nq2 = await post("/api/queue", { timeControl: "none" }, t2);
@@ -380,6 +382,11 @@ try {
   const ng2 = (await api(`/api/game?id=${nq2.gameId}`, { token: t1 })).game;
   check("partida sem relógio continua ativa após lances, sem bandeira de tempo", ng2.status === "active" && ng2.whiteMs === null && ng2.blackMs === null && ng2.moves.length === 2);
   await post("/api/resign", { gameId: nq2.gameId }, nb2);
+  const noneAfter1 = (await api("/api/me", { token: t1 })).profile;
+  const noneAfter2 = (await api("/api/me", { token: t2 })).profile;
+  const ngEnd = (await api(`/api/game?id=${nq2.gameId}`, { token: t1 })).game;
+  check("sem relógio: partida sem relógio não muda Elo nenhum (só V/D)", JSON.stringify(noneAfter1.ratings) === JSON.stringify(noneBefore1.ratings) && noneAfter1.rating === noneBefore1.rating && JSON.stringify(noneAfter2.ratings) === JSON.stringify(noneBefore2.ratings) && (noneAfter1.wins + noneAfter1.losses) === (noneBefore1.wins + noneBefore1.losses) + 1, `A blitz=${noneAfter1.ratings.blitz} · B blitz=${noneAfter2.ratings.blitz}`);
+  check("sem relógio: fim da partida sem relógio guarda delta null (sem Elo)", ngEnd.whiteDelta === null && ngEnd.blackDelta === null && ngEnd.whiteEloBefore === null, `delta=${ngEnd.whiteDelta}`);
   const chNone = await post("/api/challenge", { username: u2, timeControl: "none", variant: "padrao" }, t1);
   const accNone = await post("/api/challenge/respond", { challengeId: chNone.challenge.id, accept: true }, t2);
   const cgNone = (await api(`/api/game?id=${accNone.gameId}`, { token: t1 })).game;
@@ -468,7 +475,7 @@ try {
   const dTourT = dTour.tournaments.find((x) => x.id === tour.tournament.id);
   const dTourWinner = dTour.players.find((p) => p.id === tourWinnerId);
   const dTourLoser = dTour.players.find((p) => p.id === r1.profile.id);
-  check("ranking salvo: após a partida de torneio, o disco tem o Elo e V/D dos dois jogadores", dTourWinner?.rating === tourWinnerBefore.rating + eloDelta(tourWinnerBefore.rating, tourLoserBefore.rating, eloK(tourWinnerBefore.rating, tourWinnerBefore.wins + tourWinnerBefore.draws + tourWinnerBefore.losses)) && dTourLoser?.losses === tourLoserBefore.losses + 1, `vencedor=${dTourWinner?.rating} perdedor=${dTourLoser?.rating} ${dTourLoser?.losses}D`);
+  check("ranking salvo: após a partida de torneio, o disco tem o Elo Blitz e V/D dos dois jogadores", dTourWinner?.ratings?.blitz === tourWinnerBefore.ratings.blitz + eloDelta(tourWinnerBefore.ratings.blitz, tourLoserBefore.ratings.blitz, eloK(tourWinnerBefore.ratings.blitz, tourWinnerBefore.ratingGames.blitz)) && dTourLoser?.losses === tourLoserBefore.losses + 1, `vencedor blitz=${dTourWinner?.ratings?.blitz} perdedor=${dTourLoser?.ratings?.blitz} ${dTourLoser?.losses}D`);
   check("ranking salvo: após a partida de torneio, o disco tem o resultado, o delta e 1 ponto do vencedor no torneio", dgTour?.status === "finished" && dgTour?.tournamentId === tour.tournament.id && dgTour?.whiteDelta != null && dTourT?.standings?.[tourWinnerId] === 1, `pontos=${dTourT?.standings?.[tourWinnerId]} delta=${dgTour?.whiteDelta}/${dgTour?.blackDelta}`);
   // Terminar o torneio (3 rodadas no Suíço) para não deixar partidas
   // ativas que atrapalhem os testes seguintes: a fila casa com quem já
@@ -1033,10 +1040,13 @@ try {
   check("ritmo: fim da partida guarda o delta da categoria (brancas -20, pretas +20 no Blitz)", cRes1.game.whiteCatDelta === -20 && cRes1.game.blackCatDelta === 20 && cRes1.game.whiteCatRatingBefore === 1200, `catDelta=${cRes1.game.whiteCatDelta}/${cRes1.game.blackCatDelta}`);
   const cMe1 = (await api("/api/me", { token: cT1 })).profile;
   const cMe2 = (await api("/api/me", { token: cT2 })).profile;
-  check("ritmo: Blitz 3+0 — perdedor cai no Blitz (1180) e no global (1180), Bullet fica 1200", cMe1.ratings.blitz === 1180 && cMe1.rating === 1180 && cMe1.ratings.bullet === 1200 && cMe2.ratings.blitz === 1220 && cMe2.rating === 1220, `A blitz=${cMe1.ratings.blitz} bullet=${cMe1.ratings.bullet} · B blitz=${cMe2.ratings.blitz}`);
+  check("ritmo: Blitz 3+0 — perdedor cai no Blitz (1180) e o Global mostra o mais forte (1180, Blitz), Bullet fica 1200", cMe1.ratings.blitz === 1180 && cMe1.rating === 1180 && cMe1.bestCategory === "blitz" && cMe1.ratings.bullet === 1200 && cMe2.ratings.blitz === 1220 && cMe2.rating === 1220 && cMe2.bestCategory === "blitz", `A blitz=${cMe1.ratings.blitz} bullet=${cMe1.ratings.bullet} · B blitz=${cMe2.ratings.blitz}`);
   const cLb = await api("/api/lobby", { token: cT1 });
   check("ritmo: ranking tem abas por ritmo (Global, Bullet, Blitz, Rápidas, Clássico)", !!cLb.leaderboards && !!cLb.leaderboards.global && !!cLb.leaderboards.bullet && !!cLb.leaderboards.blitz && !!cLb.leaderboards.rapidas && !!cLb.leaderboards.classico, `abas=${Object.keys(cLb.leaderboards || {}).join(",")}`);
-  check("ritmo: aba Blitz mostra o rating Blitz (1220) e a aba Global mostra o Elo global (1220); o Bullet fica 1200", cLb.leaderboards.blitz.find((p) => p.name === cU2)?.rating === 1220 && cLb.leaderboards.global.find((p) => p.name === cU2)?.rating === 1220 && cMe2.ratings.bullet === 1200, `blitz=${cLb.leaderboards.blitz.find((p) => p.name === cU2)?.rating} bullet=${cMe2.ratings.bullet}`);
+  check("ritmo: aba Blitz mostra o rating Blitz (1220) e a aba Global mostra o maior Elo (1220) com o ritmo certo (Blitz); o Bullet fica 1200", cLb.leaderboards.blitz.find((p) => p.name === cU2)?.rating === 1220 && cLb.leaderboards.blitz.find((p) => p.name === cU2)?.ratingCategory === "blitz" && cLb.leaderboards.global.find((p) => p.name === cU2)?.rating === 1220 && cLb.leaderboards.global.find((p) => p.name === cU2)?.ratingCategory === "blitz" && cMe2.ratings.bullet === 1200, `blitz=${cLb.leaderboards.blitz.find((p) => p.name === cU2)?.rating} bullet=${cMe2.ratings.bullet}`);
+  const blitzSorted = cLb.leaderboards.blitz.every((p, i, arr) => i === 0 || arr[i - 1].rating >= p.rating);
+  const globalSorted = cLb.leaderboards.global.every((p, i, arr) => i === 0 || arr[i - 1].rating >= p.rating);
+  check("ritmo: Ranking de Blitz ordena pelo Elo Blitz (maior primeiro) e o Global pelo maior Elo", blitzSorted && globalSorted && cLb.leaderboards.blitz.find((p) => p.name === cU2)?.rating === 1220, `blitz ordenado=${blitzSorted} global ordenado=${globalSorted}`);
   check("variantes: /api/lobby lista as 5 variantes (inclui 3-Check e Rei do Centro)", Array.isArray(cLb.variants) && cLb.variants.some((v) => v.key === "3check") && cLb.variants.some((v) => v.key === "koth") && cLb.variants.length === 5, `variantes=${(cLb.variants || []).map((v) => v.key).join(",")}`);
   const cCh2 = await post("/api/challenge", { username: cU1, timeControl: "1+0", variant: "padrao" }, cT2);
   const cAcc2 = await post("/api/challenge/respond", { challengeId: cCh2.challenge.id, accept: true }, cT1);
@@ -1044,6 +1054,36 @@ try {
   const cMe1b = (await api("/api/me", { token: cT1 })).profile;
   const cMe2b = (await api("/api/me", { token: cT2 })).profile;
   check("ritmo: Bullet 1+0 — vencedor sobe no Bullet (1220) e o Blitz não muda (1180/1220)", cMe1b.ratings.bullet === 1220 && cMe1b.ratings.blitz === 1180 && cMe2b.ratings.bullet === 1180 && cMe2b.ratings.blitz === 1220, `A bullet=${cMe1b.ratings.bullet} blitz=${cMe1b.ratings.blitz} · B bullet=${cMe2b.ratings.bullet}`);
+
+  // Migração do Elo por ritmo a partir do histórico: os Elos por ritmo
+  // não foram preenchidos com o histórico — todo mundo ficou no 1200
+  // inicial, mesmo com partidas jogadas (ex.: GM_Kaique 5V 0E 0D com
+  // 1200 em Blitz, quando o Blitz dele é 1281; dropsaut67 5D com 1200,
+  // quando o Blitz dele é 1119). A migração soma os deltas já gravados
+  // em cada partida (whiteDelta/blackDelta) por jogador e por ritmo, a
+  // partir de 1200.
+  const migState = {
+    players: [
+      { id: 1, name: "KaiqueMig", ratings: { bullet: 1200, blitz: 1200, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 0, rapidas: 0, classico: 0 }, rating: 1200, wins: 5, draws: 0, losses: 0 },
+      { id: 2, name: "DropsMig", ratings: { bullet: 1200, blitz: 1200, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 0, rapidas: 0, classico: 0 }, rating: 1200, wins: 0, draws: 0, losses: 5 },
+      { id: 3, name: "SemJogosMig", ratings: { bullet: 1200, blitz: 1200, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 0, rapidas: 0, classico: 0 }, rating: 1800, wins: 0, draws: 0, losses: 0 },
+    ],
+    games: [20, 18, 16, 14, 13].map((d, i) => ({ id: i + 1, whiteId: 1, blackId: 2, status: "finished", result: "1-0", timeControl: "3+0", whiteDelta: d, blackDelta: -d, whiteCatDelta: null, blackCatDelta: null })),
+  };
+  migrateLegacyRatings(migState);
+  check("migração: histórico de blitz soma os deltas — Kaique 1200+81=1281 Blitz, Drops 1119, Bullet fica 1200", migState.players[0].ratings.blitz === 1281 && migState.players[1].ratings.blitz === 1119 && migState.players[0].ratings.bullet === 1200 && migState.players[1].ratings.bullet === 1200, `Kaique blitz=${migState.players[0].ratings.blitz} · Drops blitz=${migState.players[1].ratings.blitz}`);
+  check("migração: Elo global antigo é apagado e V/E/D não mudam", !("rating" in migState.players[0]) && !("rating" in migState.players[1]) && migState.players[0].wins === 5 && migState.players[1].losses === 5, `V=${migState.players[0].wins} D=${migState.players[1].losses}`);
+  check("migração: sem partidas, o global antigo (1800) vira o ritmo mais jogado (Blitz)", migState.players[2].ratings.blitz === 1800 && migState.players[2].ratings.bullet === 1200, `blitz=${migState.players[2].ratings.blitz}`);
+  check("migração: o maior Elo com o ritmo certo — Kaique é 1281 Blitz, Drops é 1119 Blitz", bestRating(migState.players[0]).rating === 1281 && bestRating(migState.players[0]).category === "blitz" && bestRating(migState.players[1]).rating === 1119 && bestRating(migState.players[1]).category === "blitz", `Kaique=${bestRating(migState.players[0]).rating} ${bestRating(migState.players[0]).category} · Drops=${bestRating(migState.players[1]).rating} ${bestRating(migState.players[1]).category}`);
+  check("migração: o nº de partidas do ritmo também é reconstruído (5 jogos de blitz cada)", migState.players[0].ratingGames.blitz === 5 && migState.players[1].ratingGames.blitz === 5 && migState.players[0].ratingGames.bullet === 0, `jogos blitz=${migState.players[0].ratingGames.blitz}/${migState.players[1].ratingGames.blitz}`);
+  check("migração: correr duas vezes não soma os deltas duas vezes", (() => { migrateLegacyRatings(migState); return migState.players[0].ratings.blitz === 1281 && migState.players[1].ratings.blitz === 1119; })(), `blitz=${migState.players[0].ratings.blitz}/${migState.players[1].ratings.blitz}`);
+  const migLive = {
+    players: [{ id: 1, name: "VivoMig", ratings: { bullet: 1200, blitz: 1220, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 1, rapidas: 0, classico: 0 }, rating: 1220, wins: 1, draws: 0, losses: 0 }],
+    games: [{ id: 1, whiteId: 1, blackId: 2, status: "finished", result: "1-0", timeControl: "3+0", whiteDelta: 20, blackDelta: -20, whiteCatDelta: 20, blackCatDelta: -20 }],
+  };
+  migrateLegacyRatings(migLive);
+  check("migração: partida que já atualizou o ritmo ao vivo não soma duas vezes", migLive.players[0].ratings.blitz === 1220, `blitz=${migLive.players[0].ratings.blitz}`);
+  check("título: XGM é pelo Elo mais forte (Blitz 2500), mesmo com o resto a 1200 — e 2099 não dá título", titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2500, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer")?.abbr === "XGM" && titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2099, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer") === null, `XGM com blitz 2500`);
 
   // Partida casual na fila: não mexe em Elo nenhum nem em V/D, e fica
   // marcada como casual no histórico.
@@ -1057,7 +1097,7 @@ try {
   const cRes2 = await post("/api/resign", { gameId: cQ2.gameId }, cT2);
   check("casual: desistência na partida casual não muda o Elo (delta 0)", cRes2.game.whiteDelta === 0 && cRes2.game.blackDelta === 0 && cRes2.game.whiteCatDelta === 0, `delta=${cRes2.game.whiteDelta}/${cRes2.game.blackDelta}`);
   const cEloA2 = (await api("/api/me", { token: cT1 })).profile, cEloB2 = (await api("/api/me", { token: cT2 })).profile;
-  check("casual: após a partida casual, Elo global e por ritmo não mudam para ninguém", cEloA2.rating === cEloA.rating && cEloA2.ratings.blitz === cEloA.ratings.blitz && cEloB2.rating === cEloB.rating && cEloB2.ratings.blitz === cEloB.ratings.blitz, `A ${cEloA.rating}→${cEloA2.rating} · B ${cEloB.rating}→${cEloB2.rating}`);
+  check("casual: após a partida casual, Elo mais forte e por ritmo não mudam para ninguém", cEloA2.rating === cEloA.rating && cEloA2.ratings.blitz === cEloA.ratings.blitz && cEloB2.rating === cEloB.rating && cEloB2.ratings.blitz === cEloB.ratings.blitz, `A ${cEloA.rating}→${cEloA2.rating} · B ${cEloB.rating}→${cEloB2.rating}`);
   check("casual: após a partida casual, vitórias/derrotas não mudam", cEloA2.wins === cEloA.wins && cEloA2.losses === cEloA.losses && cEloB2.wins === cEloB.wins && cEloB2.losses === cEloB.losses, `A ${cEloA.wins}V/${cEloA.losses}D → ${cEloA2.wins}V/${cEloA2.losses}D`);
   const cLb2 = await api("/api/lobby", { token: cT1 });
   check("casual: partidas recentes marcam a partida como casual", cLb2.myRecent.find((x) => x.id === cQ2.gameId)?.casual === true, `casual=${cLb2.myRecent.find((x) => x.id === cQ2.gameId)?.casual}`);

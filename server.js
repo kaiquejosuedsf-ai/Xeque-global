@@ -34,10 +34,14 @@ export const TIME_CONTROLS = {
   // Tempo livre: sem relógio, sem pressão e sem bandeira de tempo.
   "none": { initialMs: null, incrementMs: 0, label: "Sem relógio" },
 };
-// Ratings por ritmo (Lote A): cada jogador tem um rating por categoria
-// (Bullet, Blitz, Rápidas, Clássico) além do Elo global. Os títulos
-// XMN–XGM continuam pelo Elo global. Contas existentes começam com
-// 1200 em cada categoria (ver ensureRatings, chamado em normalizeDb).
+// Ratings por ritmo: cada jogador tem um rating por categoria (Bullet,
+// Blitz, Rápidas, Clássico) — não existe Elo global. Cada partida só
+// muda o Elo do ritmo dela. A visão "Global" do Ranking e do Perfil
+// mostra o Elo MAIS FORTE do jogador, sempre com o ritmo marcado
+// (ex.: Blitz · 1813), e os títulos XMN–XGM são por esse Elo mais
+// forte (ver bestRating). Contas existentes começam com 1200 em cada
+// categoria (ver ensureRatings, chamado em normalizeDb); o histórico
+// antigo é reconstruído pela migração (ver migrateLegacyRatings).
 export const RATING_CATEGORIES = ["bullet", "blitz", "rapidas", "classico"];
 export const RATING_CATEGORY_LABELS = { bullet: "Bullet", blitz: "Blitz", rapidas: "Rápidas", classico: "Clássico" };
 export function categoryForTimeControl(tcKey) {
@@ -45,7 +49,7 @@ export function categoryForTimeControl(tcKey) {
   if (tcKey === "3+0" || tcKey === "3+2" || tcKey === "5+0" || tcKey === "5+3") return "blitz";
   if (tcKey === "10+5" || tcKey === "15+10") return "rapidas";
   if (tcKey === "30+20" || tcKey === "60+30") return "classico";
-  return null; // "none" (sem relógio): só o Elo global muda
+  return null; // "none" (sem relógio): não tem ritmo — não muda Elo nenhum
 }
 // Garante os ratings por ritmo (1200) e a contagem de partidas por
 // ritmo (0) de um jogador — contas antigas, sem estes campos, começam
@@ -59,6 +63,92 @@ export function ensureRatings(p) {
     if (!Number.isInteger(p.ratingGames[c])) p.ratingGames[c] = 0;
   }
   return p;
+}
+// Elo mais forte do jogador: o maior rating entre os ritmos, sempre com
+// o ritmo marcado. Não existe Elo global: a visão "Global" do Ranking
+// e do Perfil mostra este Elo e diz de que ritmo ele é (ex.: Blitz ·
+// 1813). Desempate: mais partidas no ritmo; depois a ordem Bullet,
+// Blitz, Rápidas, Clássico.
+export function bestRating(p) {
+  ensureRatings(p);
+  // Só contam os ritmos que o jogador já jogou: um Bullet 1200 que ele
+  // nunca jogou não é "o Elo mais forte" dele — o Elo dele é o do ritmo
+  // que ele joga (ex.: Blitz 1180 depois de só jogar blitz). Sem nenhuma
+  // partida, vale o maior rating de todos (cobre o fundador restaurado,
+  // com 2500 em todos os ritmos); conta nova, com tudo a 1200, não tem
+  // ritmo para marcar (categoria null).
+  const played = RATING_CATEGORIES.filter((c) => (p.ratingGames[c] || 0) > 0);
+  const pool = played.length ? played : RATING_CATEGORIES;
+  let best = { rating: p.ratings[pool[0]], category: pool[0] };
+  for (const c of pool) {
+    const r = p.ratings[c], g = p.ratingGames[c] || 0;
+    if (r > best.rating || (r === best.rating && g > (p.ratingGames[best.category] || 0))) best = { rating: r, category: c };
+  }
+  if (!played.length && best.rating === 1200) return { rating: 1200, category: null };
+  return best;
+}
+// Migração do Elo por ritmo (o Elo global não existe mais). Corre em
+// normalizeDb(), no arranque e ao carregar do Postgres.
+// - Partidas antigas (antes do Lote A) não tinham delta por ritmo, só o
+//   delta global (whiteDelta/blackDelta). O Elo de cada ritmo é
+//   reconstruído somando esses deltas por jogador e por ritmo, a partir
+//   de 1200: ex.: 5 vitórias de blitz somando +81 -> Blitz 1281; 5
+//   derrotas somando -81 -> Blitz 1119. Quem não tem partida num ritmo
+//   fica com 1200 nele. Partidas que já atualizaram o ritmo ao vivo
+//   (whiteCatDelta gravado) não entram na soma — senão contavam duas
+//   vezes. O piso é 100, como no fim de partida.
+// - A migração corre uma só vez por jogador (p.ratingsMigrated): na
+//   segunda vez não soma nada de novo. Isto é seguro mesmo com
+//   reinícios: o estado inteiro (jogadores + partidas) é gravado numa
+//   só linha, por isso ou a migração persiste toda de uma vez, ou não
+//   persiste e corre de novo do zero sobre o estado original.
+// - Sem histórico aproveitável (sem partidas com delta gravado) e com
+//   Elo global antigo diferente de 1200, o global antigo vira o Elo do
+//   ritmo mais jogado do jogador (ou Blitz, o ritmo mais jogado do
+//   site, se não há partidas). V/E/D nunca são apagados.
+// - No fim, o campo `rating` (global) é apagado: não existe mais.
+// Devolve true se mudou algum jogador.
+export function migrateLegacyRatings(state) {
+  const players = state?.players || [];
+  const games = state?.games || [];
+  let changed = false;
+  for (const p of players) {
+    if (!p || p.ratingsMigrated) continue;
+    ensureRatings(p);
+    let hasDeltaHistory = false;
+    for (const cat of RATING_CATEGORIES) {
+      let missed = 0, missedGames = 0;
+      for (const g of games) {
+        if (g.status !== "finished" || g.casual) continue;
+        if (g.whiteId !== p.id && g.blackId !== p.id) continue;
+        if ((g.category ?? categoryForTimeControl(g.timeControl)) !== cat) continue;
+        if (g.whiteCatDelta != null || g.blackCatDelta != null) continue; // já contou ao vivo
+        missedGames++;
+        const d = g.whiteId === p.id ? g.whiteDelta : g.blackDelta;
+        if (typeof d === "number") { missed += d; hasDeltaHistory = true; }
+      }
+      // O nº de partidas do ritmo também é reconstruído: sem ele, o
+      // "Elo mais forte" (bestRating) não saberia que o jogador já
+      // jogou esse ritmo, e o K da FIDE ficava errado.
+      if (missedGames) { p.ratingGames[cat] = (p.ratingGames[cat] || 0) + missedGames; changed = true; }
+      if (missed !== 0) { p.ratings[cat] = Math.max(100, p.ratings[cat] + missed); changed = true; }
+    }
+    if (!hasDeltaHistory && Number.isFinite(p.rating) && p.rating !== 1200) {
+      const counts = {};
+      for (const g of games) {
+        if (g.status !== "finished" || g.casual) continue;
+        if (g.whiteId !== p.id && g.blackId !== p.id) continue;
+        const cat = g.category ?? categoryForTimeControl(g.timeControl);
+        if (cat) counts[cat] = (counts[cat] || 0) + 1;
+      }
+      let bestCat = "blitz", bestN = 0;
+      for (const c of RATING_CATEGORIES) if ((counts[c] || 0) > bestN) { bestN = counts[c] || 0; bestCat = c; }
+      if (p.ratings[bestCat] === 1200) { p.ratings[bestCat] = Math.max(100, p.rating); changed = true; }
+    }
+    if ("rating" in p) { delete p.rating; changed = true; }
+    p.ratingsMigrated = true;
+  }
+  return changed;
 }
 // Recordes de treino do Lote B (guardados por jogador): melhor Rush
 // (problemas e pontos), melhor Streak (sequência) e melhor Coordenadas
@@ -77,8 +167,7 @@ export function categoryRating(p, tcKey) {
   return p.ratings[cat];
 }
 // Deltas de rating de um par (brancas/pretas) para um resultado, com o
-// K de cada lado: 1-0, 0-1 ou empate. É a mesma conta do Elo global,
-// por isso serve também para o rating da categoria.
+// K de cada lado: 1-0, 0-1 ou empate. É a conta do Elo por ritmo.
 export function ratingDeltas(result, ratingW, ratingB, kW, kB) {
   if (result === "1/2-1/2") {
     const { da, db } = eloDrawDelta(ratingW, ratingB, kW, kB);
@@ -158,10 +247,11 @@ const FOUNDER_RATING = 2500;
 const DONATION_PIX_KEY = "a5db68b3-5472-4f6c-911a-3bda8db37e41";
 const DONATION_AMOUNTS = [2, 5, 10, 25];
 const isFounderName = (n) => String(n ?? "").trim().toLowerCase().replace(/_/g, "").includes("kaique");
-// Título só pelo Elo (XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500).
+// Título pelo Elo que lhe passam (o Elo mais forte do jogador — ver
+// bestRating). XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500.
 // O fundador não ganha título automático: só tem XGM quem tem 2500 de Elo,
 // e a estrela "★ XGM" só aparece para quem restaurou o estatuto de fundador.
-function titleFor(rating, name, founder = false) {
+export function titleFor(rating, name, founder = false) {
   const t = HONOR_TITLES.find((x) => rating >= x.min);
   if (!t) return null;
   const isFounder = founder && t.abbr === "XGM";
@@ -170,7 +260,9 @@ function titleFor(rating, name, founder = false) {
 // Restauração manual e explícita do fundador (botão no Perfil): só é
 // chamada pelo endpoint POST /api/founder/restore, nunca automaticamente.
 function restoreFounder(p) {
-  if (p && isFounderName(p.name)) { p.rating = FOUNDER_RATING; p.founder = true; p.updatedAt = Date.now(); return true; }
+  // Sem Elo global: restaurar o fundador põe 2500 em TODOS os ritmos —
+  // o Elo mais forte volta a ser 2500 e o título XGM volta com ele.
+  if (p && isFounderName(p.name)) { ensureRatings(p); for (const c of RATING_CATEGORIES) p.ratings[c] = FOUNDER_RATING; p.founder = true; p.updatedAt = Date.now(); return true; }
   return false;
 }
 
@@ -188,6 +280,10 @@ function normalizeDb() {
   if (!Number.isInteger(db.nextChatMessageId)) db.nextChatMessageId = db.chatMessages.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
   if (!Number.isInteger(db.nextTrainingSessionId)) db.nextTrainingSessionId = db.trainingSessions.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
   for (const p of db.players || []) { ensureRatings(p); ensureTraining(p); }
+  // Reconstrói os Elos por ritmo a partir do histórico (ver
+  // migrateLegacyRatings) e apaga o Elo global, que não existe mais.
+  // Corre no arranque e ao carregar do Postgres; é idempotente.
+  migrateLegacyRatings(db);
 }
 try { if (fs.existsSync(DATA_FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) }; } catch {}
 normalizeDb();
@@ -355,8 +451,6 @@ function applyResult(game, result, reason, clocks) {
   Object.assign(game, { status: "finished", result, endReason: reason, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs, drawOfferBy: null, updatedAt: now });
   const white = playerById(game.whiteId), black = playerById(game.blackId);
   if (!white || !black) return game;
-  const whiteBefore = white.rating, blackBefore = black.rating;
-  game.whiteEloBefore = whiteBefore; game.blackEloBefore = blackBefore;
   // Partida casual (sem Elo): não mexe em nenhum Elo, não conta
   // vitória/empate/derrota e não entra no ranking — só fica marcada
   // como casual no histórico. O torneio continua a somar os pontos.
@@ -367,20 +461,17 @@ function applyResult(game, result, reason, clocks) {
     save();
     return game;
   }
-  const kWhite = eloK(white.rating, white.wins + white.draws + white.losses);
-  const kBlack = eloK(black.rating, black.wins + black.draws + black.losses);
-  const gd = ratingDeltas(result, white.rating, black.rating, kWhite, kBlack);
-  white.rating = result === "1-0" || result === "1/2-1/2" ? white.rating + gd.white : Math.max(100, white.rating + gd.white);
-  black.rating = result === "0-1" || result === "1/2-1/2" ? black.rating + gd.black : Math.max(100, black.rating + gd.black);
-  if (result === "1/2-1/2") { white.draws++; black.draws++; }
-  else if (result === "1-0") { white.wins++; black.losses++; }
-  else { black.wins++; white.losses++; }
-  // Rating da categoria (Bullet/Blitz/Rápidas/Clássico): a mesma regra
-  // K da FIDE, mas com o rating e o número de partidas DA CATEGORIA.
-  // "Sem relógio" não tem categoria: só o Elo global muda.
+  // Não existe Elo global: cada partida só muda o Elo do ritmo dela
+  // (Bullet/Blitz/Rápidas/Clássico), com o K da FIDE do ritmo (o
+  // rating e o número de partidas DA CATEGORIA). O delta e o Elo de
+  // antes que a tela de fim mostra (whiteDelta/whiteEloBefore) passam
+  // a ser os do ritmo da partida. "Sem relógio" não tem ritmo: não
+  // muda Elo nenhum (delta null) — V/E/D continuam a contar.
   const cat = categoryForTimeControl(game.timeControl);
   game.whiteCatDelta = null; game.blackCatDelta = null;
   game.whiteCatRatingBefore = null; game.blackCatRatingBefore = null;
+  game.whiteDelta = null; game.blackDelta = null;
+  game.whiteEloBefore = null; game.blackEloBefore = null;
   if (cat) {
     ensureRatings(white); ensureRatings(black);
     const wCatBefore = white.ratings[cat], bCatBefore = black.ratings[cat];
@@ -392,11 +483,14 @@ function applyResult(game, result, reason, clocks) {
     white.ratingGames[cat]++; black.ratingGames[cat]++;
     game.whiteCatDelta = white.ratings[cat] - wCatBefore; game.blackCatDelta = black.ratings[cat] - bCatBefore;
     game.whiteCatRatingBefore = wCatBefore; game.blackCatRatingBefore = bCatBefore;
+    // Delta real aplicado (depois do piso de 100): é o delta da categoria.
+    game.whiteDelta = game.whiteCatDelta; game.blackDelta = game.blackCatDelta;
+    game.whiteEloBefore = wCatBefore; game.blackEloBefore = bCatBefore;
   }
+  if (result === "1/2-1/2") { white.draws++; black.draws++; }
+  else if (result === "1-0") { white.wins++; black.losses++; }
+  else { black.wins++; white.losses++; }
   white.updatedAt = now; black.updatedAt = now;
-  // Delta real aplicado (depois do piso de 100): branco e preto somam o que
-  // de facto ganharam/perderam. Não há piso de fundador: quem perdeu, perde.
-  game.whiteDelta = white.rating - whiteBefore; game.blackDelta = black.rating - blackBefore;
   if (game.tournamentId) updateTournamentAfterGame(game);
   // O ranking é gravado logo no fim da partida, aqui — não só na memória.
   // Isto é o que garante o fim por tempo: a bandeira só é descoberta
@@ -482,7 +576,7 @@ function toGameState(gameIn, me) {
   const white = playerById(game.whiteId), black = playerById(game.blackId);
   const clocks = liveClocks(game, Date.now());
   const myColor = me ? (me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null) : null;
-  const pub = (p, fallback) => p ? { id: p.id, name: p.name, country: p.country, rating: p.rating, title: titleFor(p.rating, p.name, p.founder) } : { id: 0, name: fallback, country: "", rating: 1200, title: null };
+  const pub = (p, fallback) => { if (!p) return { id: 0, name: fallback, country: "", rating: 1200, bestCategory: null, title: null }; const b = bestRating(p); return { id: p.id, name: p.name, country: p.country, rating: b.rating, bestCategory: b.category, title: titleFor(b.rating, p.name, p.founder) }; };
   let chess; try { chess = new Chess(game.fen); } catch { chess = new Chess(); }
   const moves = parseMoves(game.moves);
   const { fens, lastMove } = gameFens(game.initialFen || new Chess().fen(), moves);
@@ -503,7 +597,7 @@ function toGameState(gameIn, me) {
     createdAt: new Date(game.createdAt).toISOString(),
   };
 }
-const pubPlayer = (p) => { ensureRatings(p); ensureTraining(p); return { id: p.id, name: p.name, country: p.country, rating: p.rating, ratings: { ...p.ratings }, ratingGames: { ...p.ratingGames }, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(p.rating, p.name, p.founder), bestRush: p.bestRush ? { ...p.bestRush } : null, bestStreak: p.bestStreak, bestCoordinates: p.bestCoordinates ? { ...p.bestCoordinates } : null }; };
+const pubPlayer = (p) => { ensureRatings(p); ensureTraining(p); const b = bestRating(p); return { id: p.id, name: p.name, country: p.country, rating: b.rating, bestCategory: b.category, ratings: { ...p.ratings }, ratingGames: { ...p.ratingGames }, wins: p.wins, losses: p.losses, draws: p.draws, title: titleFor(b.rating, p.name, p.founder), bestRush: p.bestRush ? { ...p.bestRush } : null, bestStreak: p.bestStreak, bestCoordinates: p.bestCoordinates ? { ...p.bestCoordinates } : null }; };
 
 // ---------- Treino ----------
 export const PUZZLES = [
@@ -837,7 +931,10 @@ function pairSwiss(players, history) {
   return pairs;
 }
 function startTournamentRound(t, state = db) {
-  const players = t.players.map((id) => ({ id, points: t.standings[id] || 0, rating: playerByIdIn(state, id)?.rating || 1200 }));
+  // Semente pelo Elo do ritmo do torneio (ou pelo Elo mais forte, se o
+  // torneio for sem relógio, que não tem ritmo).
+  const cat = categoryForTimeControl(t.timeControl);
+  const players = t.players.map((id) => { const p = playerByIdIn(state, id); return { id, points: t.standings[id] || 0, rating: p ? (cat ? (ensureRatings(p).ratings[cat] ?? 1200) : bestRating(p).rating) : 1200 }; });
   let pairs = [];
   if (t.format === "mata-mata") {
     const seeded = [...players].sort((a, b) => b.rating - a.rating);
@@ -1125,7 +1222,7 @@ function pruneChallenges() {
 }
 function pubChallenge(c) {
   const from = playerById(c.fromId), to = playerById(c.toId);
-  return { id: c.id, fromId: c.fromId, fromName: from?.name ?? "?", fromRating: from?.rating ?? 1200, toId: c.toId, toName: to?.name ?? "?", toRating: to?.rating ?? 1200, timeControl: c.timeControl, variant: c.variant, casual: !!c.casual, status: c.status, createdAt: c.createdAt, expiresAt: c.expiresAt };
+  return { id: c.id, fromId: c.fromId, fromName: from?.name ?? "?", fromRating: from ? bestRating(from).rating : 1200, toId: c.toId, toName: to?.name ?? "?", toRating: to ? bestRating(to).rating : 1200, timeControl: c.timeControl, variant: c.variant, casual: !!c.casual, status: c.status, createdAt: c.createdAt, expiresAt: c.expiresAt };
 }
 function challengesFor(me) {
   pruneChallenges();
@@ -1440,7 +1537,8 @@ function toBotState(bg, me) {
   const chess = new Chess(bg.fen);
   const clocks = bg.timeControl === "none" ? { whiteMs: null, blackMs: null } : liveClocks(bg, Date.now());
   const botName = `Computador (${BOT_LEVELS[bg.level]?.label || "Médio"})`;
-  const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: me?.rating ?? 1200, title: me ? titleFor(me.rating, me.name, me.founder) : null };
+  const hb = me ? bestRating(me) : null;
+  const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: hb ? hb.rating : 1200, bestCategory: hb ? hb.category : null, title: me ? titleFor(hb.rating, me.name, me.founder) : null };
   const bot = { id: 0, name: botName, country: "", rating: 1200, title: null };
   const botMoves = parseMoves(bg.moves);
   const { fens: botFens, lastMove: botLastMove } = gameFens(bg.initialFen || new Chess().fen(), botMoves);
@@ -1670,8 +1768,9 @@ export function chatRateOk(lastMs, now = Date.now()) { return now - lastMs >= CH
 export function pruneChatMessages(list) { return list.slice(-CHAT_KEEP); }
 function pubChatMessage(m) {
   const p = playerById(m.playerId);
-  const title = p ? titleFor(p.rating, p.name, p.founder) : null;
-  return { id: m.id, playerId: m.playerId, name: p?.name ?? "?", rating: p?.rating ?? 1200, title: title ? title.label : null, text: m.text, createdAt: new Date(m.createdAt).toISOString() };
+  const b = p ? bestRating(p) : null;
+  const title = p ? titleFor(b.rating, p.name, p.founder) : null;
+  return { id: m.id, playerId: m.playerId, name: p?.name ?? "?", rating: b ? b.rating : 1200, bestCategory: b ? b.category : null, title: title ? title.label : null, text: m.text, createdAt: new Date(m.createdAt).toISOString() };
 }
 function chatMessages() { return db.chatMessages.slice(-CHAT_KEEP).map(pubChatMessage); }
 
@@ -1691,10 +1790,11 @@ const routes = {
     if (playerByName(name)) err("Esse nome já está em uso.");
     const { salt, hash } = hashPassword(pw);
     const now = Date.now();
-    // Conta nova começa como jogador normal: 1200 Elo, sem título, igual a
-    // qualquer jogador — mesmo com nome de fundador. O fundador só volta a
-    // ter 2500 Elo e XGM pelo botão "Restaurar fundador" no Perfil.
-    const p = { id: db.nextPlayerId++, viewerKey: `guest:${body.guestId || "g-" + newToken().slice(0, 12)}`, name, country: String(body.country || "").slice(0, 56), rating: 1200, founder: false, wins: 0, losses: 0, draws: 0, passwordSalt: salt, passwordHash: hash, createdAt: now, updatedAt: now };
+    // Conta nova começa como jogador normal: 1200 Elo em cada ritmo, sem
+    // título, igual a qualquer jogador — mesmo com nome de fundador. O
+    // fundador só volta a ter 2500 Elo e XGM pelo botão "Restaurar
+    // fundador" no Perfil.
+    const p = { id: db.nextPlayerId++, viewerKey: `guest:${body.guestId || "g-" + newToken().slice(0, 12)}`, name, country: String(body.country || "").slice(0, 56), founder: false, wins: 0, losses: 0, draws: 0, passwordSalt: salt, passwordHash: hash, createdAt: now, updatedAt: now };
     ensureRatings(p);
     db.players.push(p);
     const token = newToken(); db.sessions[token] = p.id; save();
@@ -1800,7 +1900,7 @@ const routes = {
     const now = Date.now();
     if (p) { p.name = name.trim(); p.country = String(country).slice(0, 56); p.updatedAt = now; }
     else {
-      p = { id: db.nextPlayerId++, viewerKey: `guest:${guestId}`, name: name.trim(), country: String(country).slice(0, 56), rating: 1200, founder: false, wins: 0, losses: 0, draws: 0, createdAt: now, updatedAt: now };
+      p = { id: db.nextPlayerId++, viewerKey: `guest:${guestId}`, name: name.trim(), country: String(country).slice(0, 56), founder: false, wins: 0, losses: 0, draws: 0, createdAt: now, updatedAt: now };
       ensureRatings(p);
       db.players.push(p);
     }
@@ -1822,13 +1922,15 @@ const routes = {
     const live = db.games.filter((g) => g.status === "active").sort((a, b) => b.id - a.id).slice(0, 12);
     const nameOf = (id) => playerById(id)?.name ?? "Oponente";
     const recent = me ? db.games.filter((g) => g.status === "finished" && (g.whiteId === me.id || g.blackId === me.id)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8) : [];
-    // Ranking por ritmo: Global (Elo global) + um por categoria. Cada
-    // aba ordena pelo rating dessa categoria; o campo `rating` da aba é
-    // o rating da categoria, e os títulos continuam pelo Elo global.
+    // Ranking por ritmo: Global (Elo mais forte, com o ritmo marcado) +
+    // um por categoria. Cada aba ordena pelo rating dessa categoria; o
+    // campo `rating` da aba é o rating da categoria (na Global, o mais
+    // forte) e `ratingCategory` diz de que ritmo ele é; os títulos são
+    // pelo Elo mais forte.
     const boardFor = (cat) => [...db.players]
-      .sort((a, b) => ((cat === "global" ? b.rating : (ensureRatings(b).ratings[cat] ?? 1200)) - (cat === "global" ? a.rating : (ensureRatings(a).ratings[cat] ?? 1200))) || a.id - b.id)
+      .sort((a, b) => ((cat === "global" ? bestRating(b).rating : (ensureRatings(b).ratings[cat] ?? 1200)) - (cat === "global" ? bestRating(a).rating : (ensureRatings(a).ratings[cat] ?? 1200))) || a.id - b.id)
       .slice(0, 20)
-      .map((p) => { const online = isOnline(p.id, now); const pub = pubPlayer(p); return { ...pub, rating: cat === "global" ? p.rating : (p.ratings[cat] ?? 1200), online, currentRhythm: online ? currentRhythmFor(p.id, now) : null }; });
+      .map((p) => { const online = isOnline(p.id, now); const pub = pubPlayer(p); return { ...pub, rating: cat === "global" ? pub.rating : (p.ratings[cat] ?? 1200), ratingCategory: cat === "global" ? pub.bestCategory : cat, online, currentRhythm: online ? currentRhythmFor(p.id, now) : null }; });
     const leaderboards = { global: boardFor("global") };
     for (const cat of RATING_CATEGORIES) leaderboards[cat] = boardFor(cat);
     return {
@@ -1856,10 +1958,10 @@ const routes = {
     // Emparelhamento pelo rating da categoria: entre quem espera no
     // mesmo ritmo, variante e modo (casual ou valendo Elo), casa com o
     // rating da categoria mais próximo do meu (sem relógio não tem
-    // categoria — aí vale o Elo global).
+    // categoria — aí vale o Elo mais forte).
     const waiting = db.queue.filter((e) => e.timeControl === body.timeControl && (e.variant || "padrao") === variant && !!e.casual === casual && e.playerId !== me.id);
-    const myRating = categoryRating(me, body.timeControl) ?? me.rating;
-    const pick = pickQueueOpponent(waiting.map((e) => ({ ...e, rating: categoryRating(playerById(e.playerId), body.timeControl) ?? playerById(e.playerId)?.rating ?? 1200 })), myRating);
+    const myRating = categoryRating(me, body.timeControl) ?? bestRating(me).rating;
+    const pick = pickQueueOpponent(waiting.map((e) => ({ ...e, rating: categoryRating(playerById(e.playerId), body.timeControl) ?? (playerById(e.playerId) ? bestRating(playerById(e.playerId)).rating : 1200) })), myRating);
     if (pick) {
       db.queue = db.queue.filter((e) => e.id !== pick.id);
       const iAmWhite = Math.random() < 0.5;
@@ -2276,9 +2378,9 @@ const routes = {
     const initialFen = game?.initialFen || new Chess().fen();
     const a = analyzeGame(initialFen, sans);
     const nameOf = (id) => playerById(id)?.name ?? "?";
-    const ratingOf = (id) => playerById(id)?.rating ?? 1200;
-    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
-    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
+    const ratingOf = (id) => { const p = playerById(id); return p ? bestRating(p).rating : 1200; };
+    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? ratingOf(botGame.playerId) : 1200 };
+    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? ratingOf(botGame.playerId) : 1200 };
     return { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: "Análise leve (material + posição, 1 lance + capturas), sem motor externo — uma estimativa, não uma análise de mestre." };
   },
   // --- Análise com Stockfish real (Lote A) ---
@@ -2324,9 +2426,9 @@ const routes = {
       };
     }
     const nameOf = (id) => playerById(id)?.name ?? "?";
-    const ratingOf = (id) => playerById(id)?.rating ?? 1200;
-    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
-    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.rating ?? 1200) : 1200 };
+    const ratingOf = (id) => { const p = playerById(id); return p ? bestRating(p).rating : 1200; };
+    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? ratingOf(botGame.playerId) : 1200 };
+    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? ratingOf(botGame.playerId) : 1200 };
     const out = { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: a.engine === "stockfish" ? `Análise Stockfish 16 (profundidade ${depth}) — melhor lance e avaliação por posição.` : "Stockfish indisponível — análise leve (material + posição), com o melhor lance leve." };
     analysisCache.set(analysisCacheKey(kind, target.id, sans, depth, a.engine), out);
     if (analysisCache.size > 50) { const first = analysisCache.keys().next().value; analysisCache.delete(first); }
