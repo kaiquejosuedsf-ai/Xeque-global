@@ -40,7 +40,8 @@
   .sq.premove-from{outline:3px solid #e74c3c;outline-offset:-3px}
   .sq.premove{outline:3px solid #e74c3c;outline-offset:-3px}
   /* Peça a ser arrastada: segue o dedo/cursor por cima do tabuleiro. */
-  .drag-ghost{position:fixed;z-index:50;pointer-events:none;font-size:clamp(24px,7vw,42px);opacity:.85;transform:translate(-50%,-50%)}
+  .drag-ghost{position:fixed;z-index:50;pointer-events:none;font-size:clamp(24px,7vw,42px);opacity:.85;transform:translate(-50%,-50%);will-change:transform,left,top}
+  button.sec.on{background:#7fa650}
   /* Painel de notação: tira a lista de lances do meio da tela e põe
      num painel próprio. No PC fica na lateral do tabuleiro; no
      celular fica abaixo dele e pode ser recolhido. */
@@ -65,7 +66,10 @@
      casa em si não é colorida, só o ponto/anel por cima da peça. */
   .sq.legal::after{content:'';position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:28%;height:28%;border-radius:50%;background:rgba(20,20,20,.28);pointer-events:none}
   .sq.legal.capture::after{width:88%;height:88%;background:transparent;border:4px solid rgba(20,20,20,.28)}
-  .w{color:#fff;text-shadow:0 2px 3px #000}.b{color:#111;text-shadow:0 1px 2px #888}
+  /* Peças brancas bem destacadas: contorno escuro em várias camadas,
+     para se verem bem também nas casas claras (antes era só uma sombra
+     fraca e a peça branca sumia no bege). As pretas não mudam. */
+  .w{color:#fff;text-shadow:0 0 2px #000,0 0 5px rgba(0,0,0,.8),0 2px 4px rgba(0,0,0,.9)}.b{color:#111;text-shadow:0 1px 2px #888}
   .clocks{display:flex;gap:10px;font-size:17px;font-weight:700;flex-wrap:wrap}
   .clock{background:#161512;padding:8px 12px;border-radius:8px}
   .clock.low{color:#ff6b6b}.clock.turn{outline:2px solid #7fa650}
@@ -122,11 +126,17 @@ let pendingMove=null;
 // está a ser revisto, ou null para acompanhar a partida ao vivo.
 let reviewPly=null;
 // Pré-lance (online): lance guardado enquanto é a vez do adversário;
-// é jogado sozinho quando a vez volta para o jogador.
+// é jogado sozinho quando a vez volta para o jogador. Nas partidas
+// online o pré-lance vive no servidor (POST /api/premove) e volta no
+// estado da partida (game.myPremove); contra o computador fica só no
+// aparelho, porque o computador responde logo no mesmo lance.
 let premove=null;
+// Pré-lance ligado/desligado: opção visível na tela da partida, guardada
+// no aparelho. Desligado, jogar fora da vez não guarda nada.
+let premoveOn=localStorage.getItem('xg-premove')!=='off';
 let notationOpen=true, lastNotationMoves=0;
 // Arrastar e soltar: estado do arrasto em curso (null fora dele).
-let dragState=null, moveAnim=null, dragHandledAt=0;
+let dragState=null, moveAnim=null, lastAnimKey=null, dragHandledAt=0;
 let view='jogar', subTreino='problemas', training=null, puzzle=null, puzzleFen=null, puzzleMoveIndex=0, puzzleSelected=null, puzzleMsg='';
 let botGameId=null;
 // Lote B — Puzzle Rush / Streak: sessão ativa no servidor + posição local.
@@ -190,7 +200,7 @@ const catLabel=c=>({bullet:'Bullet',blitz:'Blitz',rapidas:'Rápidas',classico:'C
 // verdade (lance novo, fim de partida, oferta...). O relógio é atualizado
 // sozinho, por texto, sem reconstruir o tabuleiro.
 let lastGameSig='', lobbySig='';
-function gameSig(g){return [g.fen,g.moves.join(','),g.status,g.result||'',g.endReason||'',g.inCheck?'check':'',g.isCheckmate?'mate':'',g.drawOfferBy??'',g.rematchOfferBy??'',g.rematchGameId??'',JSON.stringify(g.pockets||{}),g.whiteDelta??'',g.blackDelta??''].join('|');}
+function gameSig(g){return [g.fen,g.moves.join(','),g.status,g.result||'',g.endReason||'',g.inCheck?'check':'',g.isCheckmate?'mate':'',g.drawOfferBy??'',g.rematchOfferBy??'',g.rematchGameId??'',JSON.stringify(g.pockets||{}),JSON.stringify(g.myPremove||null),g.whiteDelta??'',g.blackDelta??''].join('|');}
 function validateSelection(){
   if(!selected||selected.startsWith('drop:')||!game)return;
   const b=fenBoard(game.fen),r=8-(+selected[1]),c='abcdefgh'.indexOf(selected[0]);
@@ -676,9 +686,16 @@ function renderGame(app){
   // computador). Na primeira vez que a partida aparece não toca nada,
   // para não soar os lances que já estavam lá.
   const gid=gameId||botGameId;
-  if(heardGameId!==gid){heardGameId=gid;lastHeardMoves=game.moves.length;reviewPly=null;premove=null;lastNotationMoves=0;}
-  else if(game.moves.length>lastHeardMoves){playMoveSound(game.moves[game.moves.length-1]);lastHeardMoves=game.moves.length;if(!pendingMove&&game.lastMove)moveAnim={from:game.lastMove.from,to:game.lastMove.to};}
+  if(heardGameId!==gid){heardGameId=gid;lastHeardMoves=game.moves.length;reviewPly=null;premove=null;lastNotationMoves=0;lastAnimKey=null;}
+  else if(game.moves.length>lastHeardMoves){playMoveSound(game.moves[game.moves.length-1]);lastHeardMoves=game.moves.length;if(!pendingMove&&game.lastMove){const k=game.lastMove.from+game.lastMove.to;if(k!==lastAnimKey)moveAnim={from:game.lastMove.from,to:game.lastMove.to};}}
   if(game.status!=='active')premove=null;
+  // Pré-lance do servidor (online): o servidor é a fonte da verdade —
+  // adota o pré-lance guardado lá; quando ele já foi jogado (o último
+  // lance é o próprio pré-lance), limpa o indicador local.
+  if(game.kind!=='bot'){
+    if(game.myPremove)premove={from:game.myPremove.from,to:game.myPremove.to,server:true};
+    else if(premove&&premove.server&&game.lastMove&&game.lastMove.from===premove.from&&game.lastMove.to===premove.to)premove=null;
+  }
   // A rever um lance no painel de notação: o tabuleiro mostra a
   // posição desse lance; null = acompanhar a partida ao vivo.
   const showFen=reviewPly!=null?(game.fens?.[reviewPly]||game.fen):game.fen;
@@ -738,7 +755,7 @@ function renderGame(app){
   const clocksHtml = flipped ? clockWHtml + clockBHtml : clockBHtml + clockWHtml;
   let h=`<div class="card">${game.endgameType?'':isBot?`<p><b>🤖 Contra o computador · ${esc(game.levelLabel||'')} · ${tcLabel(game.timeControl)}</b></p><p class="muted">Partida de treino — não vale Elo e não entra no ranking.</p>`:''}${game.endgameType?`<p><b>♔ Treino de finais · ${esc(game.endgameLabel||'')}</b></p><p class="muted">Dê xeque-mate com ${game.endgameType==='rook'?'rei e torre':'rei e dama'} contra o rei sozinho. Lances: ${game.endgameMoves??0}/50 · restam ${game.endgameMovesLeft??50}${game.hintsUsed?` · 💡 dicas usadas: ${game.hintsUsed}`:''}</p>${endgameHint?`<p>💡 ${esc(endgameHint)}</p>`:''}${game.status==='finished'&&game.endReason==='fifty'?'<p><b>Fim dos 50 lances — empate pela regra dos 50 lances.</b> Treine de novo e tente dar o mate mais rápido!</p>':''}${game.status==='finished'&&game.endReason==='checkmate'?'<p><b>🎉 Xeque-mate! Final treinado com sucesso.</b></p>':''}`:''}${checkBanner}${mateBanner}${game.timeControl==='none'?'<p class="muted">Sem relógio — tempo livre</p>':`<div class="clocks">
     ${clocksHtml}</div>`}
-  <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'}${game.casual?' · Partida casual (sem Elo)':''} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${game.variantRule?`<p class="muted">📜 ${esc(game.variantRule)}${game.variant==='3check'?` Xeques — Brancas ${game.checks?.white??0} · Pretas ${game.checks?.black??0}`:''}</p>`:''}${eloLine}${game.status==='finished'&&isBot&&!profile?'<p class="muted">🙂 Gostou? Crie sua conta grátis para jogar online, entrar no ranking Elo e participar de torneios.</p>':''}
+  <p class="muted">${tcLabel(game.timeControl)} · ${game.variant||'padrao'}${game.casual?' · Partida casual (sem Elo)':''} · ${myTurn?'Sua vez!':game.status==='active'?(me?'Vez do oponente':'Você está assistindo'):resultTxt} ${game.drawOfferForMe?'· Oponente propôs empate!':''} ${game.iOfferedDraw?'· Empate proposto, aguardando…':''} ${game.rematchOfferForMe?'· Oponente propôs revanche!':''}</p>${premove&&game.status==='active'?`<p>⏩ <b>Pré-lance: ${premove.from} → ${premove.to}</b> — joga sozinho quando for a sua vez. <button class="sec" id="premoveCancel">✕ Cancelar</button></p>`:''}${game.variantRule?`<p class="muted">📜 ${esc(game.variantRule)}${game.variant==='3check'?` Xeques — Brancas ${game.checks?.white??0} · Pretas ${game.checks?.black??0}`:''}</p>`:''}${eloLine}${game.status==='finished'&&isBot&&!profile?'<p class="muted">🙂 Gostou? Crie sua conta grátis para jogar online, entrar no ranking Elo e participar de torneios.</p>':''}
   <div class="game-wrap"><div class="board-col"><div class="board">`;
   for(let r=0;r<8;r++)for(let col=0;col<8;col++){
     const sq=sqAt(r,col);
@@ -764,6 +781,7 @@ function renderGame(app){
   if(game.status==='active'&&me){
     if(!isBot)h+=`<button id="drawBtn">Propor empate</button>`;
     h+=`<button class="sec" id="resignBtn">Desistir</button>`;
+    h+=`<button class="sec ${premoveOn?'on':''}" id="premoveBtn">⏩ Pré-lance: ${premoveOn?'ligado':'desligado'}</button>`;
     if(game.endgameType)h+=`<button id="hintEndBtn">💡 Dica</button>`;
     if(game.drawOfferForMe)h+=`<button id="accDraw">Aceitar empate</button><button class="sec" id="decDraw">Recusar empate</button>`;
   }
@@ -778,6 +796,10 @@ function renderGame(app){
   app.innerHTML=h;
   const gs2=$('#guestSignup2');if(gs2)gs2.onclick=()=>{guestMode=false;localStorage.removeItem('xg-guest-mode');authMode='register';authMsg='';gameId=null;botGameId=null;game=null;lastGameSig='';selected=null;reviewPly=null;premove=null;render();};
   const sb=$('#soundBtn');if(sb)sb.onclick=()=>{soundOn=!soundOn;localStorage.setItem('xg-sound',soundOn?'on':'off');if(soundOn)playMoveSound('e4');render();};
+  // Pré-lance: ligar/desligar (guardado no aparelho) e cancelar o
+  // pré-lance guardado (no servidor também, se for partida online).
+  const pb=$('#premoveBtn');if(pb)pb.onclick=async()=>{premoveOn=!premoveOn;localStorage.setItem('xg-premove',premoveOn?'on':'off');if(!premoveOn&&premove)await cancelPremove();else render();};
+  const pc=$('#premoveCancel');if(pc)pc.onclick=()=>cancelPremove();
   // Arrastar e soltar + clique: o arrasto usa pointerdown/move/up na
   // janela (o tabuleiro é reconstruído ao selecionar, por isso os
   // ouvintes não podem viver só na casa). O clique continua a
@@ -859,14 +881,36 @@ async function doMove(from,to){
   selected=null;legal=[];legalCaptures=[];
   let promotion;const piece=pieceAt(from);
   if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
-  if(applyMoveLocal(from,to,promotion)){pendingMove=from+to;render();}
+  // O próprio lance também desliza: a peça anima da origem ao destino
+  // (antes só o lance do adversário animava; o nosso aparecia de salto).
+  if(applyMoveLocal(from,to,promotion)){pendingMove=from+to;moveAnim={from,to,pc:promotion?(piece==='P'?promotion.toUpperCase():promotion.toLowerCase()):piece};render();}
   try{const r=game.endgameType?await post('/api/endgame/move',{botGameId,from,to,promotion}):game.kind==='bot'?await post('/api/bot/move',{botGameId,from,to,promotion}):await post('/api/move',{gameId,from,to,promotion});pendingMove=null;game=(game.endgameType||game.kind==='bot')?r.botGame:r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);render();}
   catch(e){pendingMove=null;const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';refreshGame();}
 }
+// Guarda um pré-lance fora da vez. Online vai para o servidor (que o
+// joga sozinho quando a vez volta); contra o computador fica só no
+// aparelho. Desligado, não guarda nada e avisa.
+async function setPremove(from,to){
+  if(!premoveOn){const m=$('#msg');if(m)m.innerHTML='<span class="muted">Pré-lance desligado — ligue o pré-lance para jogar fora da vez.</span>';selected=null;legal=[];legalCaptures=[];render();return;}
+  if(game.kind==='bot'||game.endgameType){premove={from,to};selected=null;legal=[];legalCaptures=[];render();return;}
+  try{
+    const r=await post('/api/premove',{gameId,from,to});
+    game=r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);premove={from,to,server:true};selected=null;legal=[];legalCaptures=[];render();
+  }catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';selected=null;legal=[];legalCaptures=[];render();}
+}
+async function cancelPremove(){
+  const hadServer=premove&&premove.server;
+  premove=null;
+  if(hadServer&&game&&game.kind!=='bot'&&gameId){try{const r=await post('/api/premove/cancel',{gameId});game=r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);}catch{}}
+  render();
+}
 // Pré-lance: se está guardado e chegou a minha vez, joga sozinho
 // (confere primeiro se continua legal — a posição pode ter mudado).
+// Nas partidas online o servidor já o jogou; aqui só fica o caso do
+// computador (ou do pré-lance local, se o envio ao servidor falhou).
 async function maybePlayPremove(){
   if(!premove||!game||game.status!=='active'||!game.myColor||game.turn!==game.myColor)return;
+  if(game.kind!=='bot'&&game.myPremove)return; // o servidor joga-o sozinho
   const pm=premove;premove=null;
   try{
     const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${pm.from}`:`/api/legal?id=${gameId}&from=${pm.from}`);
@@ -891,12 +935,15 @@ function onSquarePointerMove(e){
   if(!dragState.dragging&&Math.hypot(e.clientX-dragState.x,e.clientY-dragState.y)>10){
     dragState.dragging=true;
     const g=document.createElement('div');
-    g.className='drag-ghost';g.textContent=PIECES[pieceAt(dragState.from)]||'';
+    const pc=pieceAt(dragState.from)||'';
+    g.className='drag-ghost '+(pc?(pc===pc.toUpperCase()?'w':'b'):'');g.textContent=PIECES[pc]||'';
+    // Posição por transform (GPU): o fantasma acompanha o dedo sem saltos.
+    g.style.left='0';g.style.top='0';
     document.body.appendChild(g);dragState.ghost=g;
   }
-  if(dragState.dragging&&dragState.ghost){dragState.ghost.style.left=e.clientX+'px';dragState.ghost.style.top=e.clientY+'px';}
+  if(dragState.dragging&&dragState.ghost){dragState.ghost.style.transform=`translate(${e.clientX}px,${e.clientY}px) translate(-50%,-50%)`;}
 }
-function onSquarePointerUp(e){
+async function onSquarePointerUp(e){
   if(!dragState)return;
   const ds=dragState;dragState=null;
   if(ds.ghost)ds.ghost.remove();
@@ -906,33 +953,53 @@ function onSquarePointerUp(e){
   const to=el&&el.closest?el.closest('.sq')?.dataset.sq:null;
   if(!to||to===ds.from){onSquare(ds.from);return;}
   if(legal.includes(to)){
-    if(game.turn!==game.myColor){premove={from:ds.from,to};selected=null;legal=[];legalCaptures=[];render();}
-    else doMove(ds.from,to);
-  } else { selected=null;legal=[];legalCaptures=[];render(); }
+    if(game.turn!==game.myColor){await setPremove(ds.from,to);return;}
+    doMove(ds.from,to);return;
+  }
+  // O arrasto pode soltar antes de os lances legais chegarem: fora da
+  // vez, confere no servidor e guarda o pré-lance se for legal, em vez
+  // de largar a peça sem fazer nada.
+  if(game.turn!==game.myColor&&premoveOn){
+    try{
+      const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${ds.from}`:`/api/legal?id=${gameId}&from=${ds.from}`);
+      if(r.moves.includes(to)){await setPremove(ds.from,to);return;}
+    }catch{}
+  }
+  selected=null;legal=[];legalCaptures=[];render();
 }
 function cancelDrag(){if(dragState&&dragState.ghost)dragState.ghost.remove();dragState=null;}
 // Animação do lance novo: um fantasma da peça desliza da origem ao
-// destino (a peça de destino esconde-se durante os ~180ms).
+// destino (a peça de destino esconde-se durante a animação). O deslize
+// usa transform com easing (GPU), ~220ms — mais fluido que o left/top
+// de antes — e vale também para o próprio lance, não só para o do
+// adversário. lastAnimKey evita animar o mesmo lance duas vezes (o
+// lance otimista e a resposta do servidor).
 function runMoveAnim(){
-  if(!moveAnim||!game||!game.lastMove)return;
+  if(!moveAnim||!game)return;
   const anim=moveAnim;moveAnim=null;
   const board=document.querySelector('.board');if(!board)return;
   const fromEl=board.querySelector(`[data-sq="${anim.from}"]`);
   const toEl=board.querySelector(`[data-sq="${anim.to}"]`);
   if(!fromEl||!toEl)return;
-  const san=game.lastMove.san||'';
-  const mover=game.turn==='w'?'b':'w';
-  const letter=/^[KQRBN]/.test(san)?san[0]:'P';
-  const pc=mover==='w'?letter:letter.toLowerCase();
+  lastAnimKey=anim.from+anim.to;
+  let pc=anim.pc;
+  if(!pc){
+    if(!game.lastMove)return;
+    const san=game.lastMove.san||'';
+    const mover=game.turn==='w'?'b':'w';
+    const letter=/^[KQRBN]/.test(san)?san[0]:'P';
+    pc=mover==='w'?letter:letter.toLowerCase();
+  }
   const r0=fromEl.getBoundingClientRect(),r1=toEl.getBoundingClientRect();
   const ghost=document.createElement('div');
-  ghost.className='drag-ghost';ghost.textContent=PIECES[pc]||'';
-  ghost.style.transition='left .18s ease, top .18s ease';
-  ghost.style.left=(r0.left+r0.width/2)+'px';ghost.style.top=(r0.top+r0.height/2)+'px';
+  ghost.className='drag-ghost '+(pc===pc.toUpperCase()?'w':'b');ghost.textContent=PIECES[pc]||'';
+  ghost.style.left='0';ghost.style.top='0';
+  ghost.style.transform=`translate(${r0.left+r0.width/2}px,${r0.top+r0.height/2}px) translate(-50%,-50%)`;
+  ghost.style.transition='transform .22s cubic-bezier(.25,.8,.3,1)';
   document.body.appendChild(ghost);
   toEl.style.color='transparent';
-  requestAnimationFrame(()=>{ghost.style.left=(r1.left+r1.width/2)+'px';ghost.style.top=(r1.top+r1.height/2)+'px';});
-  setTimeout(()=>{ghost.remove();toEl.style.color='';},200);
+  requestAnimationFrame(()=>{ghost.style.transform=`translate(${r1.left+r1.width/2}px,${r1.top+r1.height/2}px) translate(-50%,-50%)`;});
+  setTimeout(()=>{ghost.remove();toEl.style.color='';},240);
 }
 async function onSquare(sq){
   if(!game||game.status!=='active'||!game.myColor)return;
@@ -944,9 +1011,10 @@ async function onSquare(sq){
   }
   if(selected&&legal.includes(sq)){
     const from=selected;
-    // Fora da vez, o lance vira pré-lance: fica guardado e joga
-    // sozinho quando a vez voltar (ver maybePlayPremove).
-    if(game.turn!==game.myColor){premove={from,to:sq};selected=null;legal=[];legalCaptures=[];render();return;}
+    // Fora da vez, o lance vira pré-lance: vai para o servidor (online)
+    // e joga sozinho quando a vez voltar; contra o computador fica no
+    // aparelho. Ver setPremove/maybePlayPremove.
+    if(game.turn!==game.myColor){await setPremove(from,sq);return;}
     await doMove(from,sq);
     return;
   }

@@ -448,7 +448,7 @@ function applyResult(game, result, reason, clocks) {
   // forem chamados de novo depois do fim, nada é somado duas vezes.
   if (game.status === "finished") return game;
   const now = Date.now();
-  Object.assign(game, { status: "finished", result, endReason: reason, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs, drawOfferBy: null, updatedAt: now });
+  Object.assign(game, { status: "finished", result, endReason: reason, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs, drawOfferBy: null, premoves: { white: null, black: null }, updatedAt: now });
   const white = playerById(game.whiteId), black = playerById(game.blackId);
   if (!white || !black) return game;
   // Partida casual (sem Elo): não mexe em nenhum Elo, não conta
@@ -511,6 +511,68 @@ function settleTimeout(game) {
   applyResult(game, hasMaterial ? (turn === "w" ? "0-1" : "1-0") : "1/2-1/2", "timeout", clocks);
   return game;
 }
+// Aplica um lance normal numa partida ativa: relógios, bolso da
+// Australiana, vitória de variante e fim de partida. Devolve o lance
+// (com SAN) ou null se o lance for ilegal (nada é mudado nesse caso).
+// É o mesmo caminho do /api/move e do pré-lance jogado pelo servidor.
+function applyGameMove(game, color, mv) {
+  let chess;
+  try { chess = new Chess(game.fen); } catch { return null; }
+  if (chess.turn() !== color) return null;
+  let move;
+  try { move = chess.move({ from: mv.from, to: mv.to, promotion: mv.promotion || "q" }); }
+  catch { return null; }
+  const now = Date.now();
+  const clocks = liveClocks(game, now);
+  const myClock = color === "w" ? clocks.whiteMs : clocks.blackMs;
+  // Peça capturada vai para o bolso de quem capturou (Australiana).
+  if (game.variant === "australiana" && move.captured) {
+    const pocket = color === "w" ? game.pockets.white : game.pockets.black;
+    pocket.push(move.captured);
+  }
+  const moves = parseMoves(game.moves);
+  const remaining = game.timeControl === "none" ? null : myClock + game.incrementMs;
+  Object.assign(game, {
+    fen: chess.fen(), moves: JSON.stringify([...moves, move.san]),
+    whiteMs: color === "w" ? remaining : clocks.whiteMs,
+    blackMs: color === "b" ? remaining : clocks.blackMs,
+    turnStartedAt: now, drawOfferBy: null, updatedAt: now,
+  });
+  // Vitória de variante primeiro: o 3º xeque ou o rei no centro
+  // ganham logo, mesmo que a posição também fosse mate/afogamento.
+  if (game.variant === "3check" || game.variant === "koth") {
+    const vw = variantWin(game.variant, chess.fen(), color, game.checks || { white: 0, black: 0 });
+    game.checks = vw.checks;
+    if (vw.result) applyResult(game, vw.result, vw.reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
+  }
+  if (game.status === "active" && chess.isGameOver()) {
+    let result, reason;
+    if (chess.isCheckmate()) { result = color === "w" ? "1-0" : "0-1"; reason = "checkmate"; }
+    else if (chess.isStalemate()) { result = "1/2-1/2"; reason = "stalemate"; }
+    else if (chess.isThreefoldRepetition()) { result = "1/2-1/2"; reason = "repetition"; }
+    else if (chess.isInsufficientMaterial()) { result = "1/2-1/2"; reason = "material"; }
+    else { result = "1/2-1/2"; reason = "fifty"; }
+    applyResult(game, result, reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
+  }
+  return move;
+}
+// Pré-lance guardado no servidor: depois de um lance, se o jogador a
+// quem cabe jogar deixou um pré-lance, ele é jogado sozinho (se
+// continuar legal na posição nova); se ficou ilegal, é descartado.
+// Pode encadear (os dois lados com pré-lance), no máximo 4 lances.
+function tryPlayPremoves(game) {
+  for (let i = 0; i < 4 && game.status === "active"; i++) {
+    settleTimeout(game);
+    if (game.status !== "active") return;
+    let turn;
+    try { turn = new Chess(game.fen).turn(); } catch { return; }
+    const key = turn === "w" ? "white" : "black";
+    const pm = game.premoves?.[key];
+    if (!pm) return;
+    game.premoves[key] = null;
+    applyGameMove(game, turn, pm);
+  }
+}
 // Chess960: rei entre as torres, bispos em cores opostas.
 function random960Fen() {
   for (;;) {
@@ -551,7 +613,7 @@ function newGame(whiteId, blackId, tcKey, opts = {}, state = db) {
   const tc = TIME_CONTROLS[tcKey] || TIME_CONTROLS["5+0"];
   const now = Date.now();
   const fen = opts.variant === "chess960" ? random960Fen() : new Chess().fen();
-  return { id: state.nextGameId++, whiteId, blackId, timeControl: tcKey, category: categoryForTimeControl(tcKey), casual: !!opts.casual, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteCatDelta: null, blackCatDelta: null, whiteCatRatingBefore: null, blackCatRatingBefore: null, checks: { white: 0, black: 0 }, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, tournamentId: opts.tournamentId || null, round: opts.round || null, initialFen: fen, createdAt: now, updatedAt: now };
+  return { id: state.nextGameId++, whiteId, blackId, timeControl: tcKey, category: categoryForTimeControl(tcKey), casual: !!opts.casual, initialMs: tc.initialMs, incrementMs: tc.incrementMs, variant: opts.variant || "padrao", fen, moves: "[]", status: "active", result: null, endReason: null, whiteDelta: null, blackDelta: null, whiteEloBefore: null, blackEloBefore: null, whiteCatDelta: null, blackCatDelta: null, whiteCatRatingBefore: null, blackCatRatingBefore: null, checks: { white: 0, black: 0 }, whiteMs: tc.initialMs, blackMs: tc.initialMs, turnStartedAt: now, drawOfferBy: null, rematchOfferBy: null, rematchGameId: null, pockets: { white: [], black: [] }, premoves: { white: null, black: null }, tournamentId: opts.tournamentId || null, round: opts.round || null, initialFen: fen, createdAt: now, updatedAt: now };
 }
 function playerByIdIn(state, id) { return state.players.find((p) => p.id === id) || null; }
 // FENs da partida lance a lance (posição inicial + depois de cada
@@ -588,7 +650,7 @@ function toGameState(gameIn, me) {
     whiteCatDelta: game.whiteCatDelta ?? null, blackCatDelta: game.blackCatDelta ?? null,
     whiteCatRatingBefore: game.whiteCatRatingBefore ?? null, blackCatRatingBefore: game.blackCatRatingBefore ?? null,
     incrementMs: game.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
-    turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor, pockets: game.pockets || { white: [], black: [] },
+    turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor, myPremove: myColor ? (game.premoves?.[myColor === "w" ? "white" : "black"] ?? null) : null, pockets: game.pockets || { white: [], black: [] },
     drawOfferForMe: game.drawOfferBy != null && me != null && game.drawOfferBy !== me.id,
     iOfferedDraw: game.drawOfferBy != null && me != null && game.drawOfferBy === me.id,
     rematchOfferForMe: game.rematchOfferBy != null && me != null && game.rematchOfferBy !== me.id,
@@ -2188,41 +2250,57 @@ const routes = {
         game.checks = vw.checks;
         if (vw.result) applyResult(game, vw.result, vw.reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
       }
+      // Largar a peça também pode libertar o pré-lance do adversário.
+      tryPlayPremoves(game);
       save(); broadcastGame(game);
       return { game: toGameState(game, me) };
     }
-    let move;
-    try { move = chess.move({ from: body.from, to: body.to, promotion: body.promotion || "q" }); }
-    catch { err("Lance ilegal."); }
-    // Peça capturada vai para o bolso de quem capturou (Australiana).
-    if (game.variant === "australiana" && move.captured) {
-      const pocket = myColor === "w" ? game.pockets.white : game.pockets.black;
-      pocket.push(move.captured);
-    }
-    const remaining = game.timeControl === "none" ? null : myClock + game.incrementMs;
-    Object.assign(game, {
-      fen: chess.fen(), moves: JSON.stringify([...moves, move.san]),
-      whiteMs: myColor === "w" ? remaining : clocks.whiteMs,
-      blackMs: myColor === "b" ? remaining : clocks.blackMs,
-      turnStartedAt: now, drawOfferBy: null, updatedAt: now,
-    });
-    // Vitória de variante primeiro: o 3º xeque ou o rei no centro
-    // ganham logo, mesmo que a posição também fosse mate/afogamento.
-    if (game.variant === "3check" || game.variant === "koth") {
-      const vw = variantWin(game.variant, chess.fen(), myColor, game.checks || { white: 0, black: 0 });
-      game.checks = vw.checks;
-      if (vw.result) applyResult(game, vw.result, vw.reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
-    }
-    if (game.status === "active" && chess.isGameOver()) {
-      let result, reason;
-      if (chess.isCheckmate()) { result = myColor === "w" ? "1-0" : "0-1"; reason = "checkmate"; }
-      else if (chess.isStalemate()) { result = "1/2-1/2"; reason = "stalemate"; }
-      else if (chess.isThreefoldRepetition()) { result = "1/2-1/2"; reason = "repetition"; }
-      else if (chess.isInsufficientMaterial()) { result = "1/2-1/2"; reason = "material"; }
-      else { result = "1/2-1/2"; reason = "fifty"; }
-      applyResult(game, result, reason, { whiteMs: game.whiteMs, blackMs: game.blackMs });
-    }
+    const move = applyGameMove(game, myColor, { from: body.from, to: body.to, promotion: body.promotion || "q" });
+    if (!move) err("Lance ilegal.");
+    // O adversário pode ter um pré-lance guardado: ele joga sozinho agora.
+    tryPlayPremoves(game);
     save(); broadcastGame(game);
+    return { game: toGameState(game, me) };
+  },
+  // --- Pré-lance (online): o jogador deixa um lance guardado fora
+  // da vez e o servidor joga-o sozinho quando a vez volta (ver
+  // tryPlayPremoves, chamado no fim de cada /api/move). O lance é
+  // conferido de novo na posição nova: se ficou ilegal, é descartado.
+  // O adversário nunca vê o pré-lance (toGameState só devolve myPremove).
+  "POST /api/premove": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const game = db.games.find((g) => g.id === Number(body.gameId));
+    if (!game) err("Partida não encontrada.", 404);
+    settleTimeout(game);
+    if (game.status !== "active") err("Esta partida já terminou.");
+    const myColor = me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null;
+    if (!myColor) err("Você não está jogando esta partida.", 403);
+    const chess = new Chess(game.fen);
+    if (chess.turn() === myColor) err("É a sua vez — jogue o lance normalmente.");
+    if (!/^[a-h][1-8]$/.test(body.from || "") || !/^[a-h][1-8]$/.test(body.to || "")) err("Casas inválidas.");
+    const piece = chess.get(body.from);
+    if (!piece || piece.color !== myColor) err("Essa peça não é sua.");
+    // Conferir na posição atual, com a vez virada (como /api/legal): o
+    // destino tem de ser um lance legal da peça agora.
+    const parts = game.fen.split(" "); parts[1] = myColor;
+    const probe = new Chess(parts.join(" "));
+    const ok = probe.moves({ square: body.from, verbose: true }).some((m) => m.to === body.to);
+    if (!ok) err("Esse lance não é legal agora.");
+    game.premoves = game.premoves || {};
+    game.premoves[myColor === "w" ? "white" : "black"] = { from: body.from, to: body.to, promotion: body.promotion || "q" };
+    game.updatedAt = Date.now();
+    save();
+    return { game: toGameState(game, me) };
+  },
+  "POST /api/premove/cancel": async ({ body, headers }) => {
+    const me = requireAuth({ body, headers });
+    const game = db.games.find((g) => g.id === Number(body.gameId));
+    if (!game) err("Partida não encontrada.", 404);
+    const myColor = me.id === game.whiteId ? "w" : me.id === game.blackId ? "b" : null;
+    if (!myColor) err("Você não está jogando esta partida.", 403);
+    if (game.premoves) game.premoves[myColor === "w" ? "white" : "black"] = null;
+    game.updatedAt = Date.now();
+    save();
     return { game: toGameState(game, me) };
   },
   "POST /api/resign": async ({ body, headers }) => {

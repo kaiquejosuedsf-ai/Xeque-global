@@ -865,6 +865,61 @@ try {
   const offTurn = await api(`/api/legal?id=${pq2.gameId}&from=g1`, { token: pqWhiteTok });
   check("pré-lance: fora da vez, /api/legal devolve os lances da peça do jogador (Ng1: f3/h3)", offTurn.moves.includes("f3") && offTurn.moves.includes("h3"), `lances=${offTurn.moves.join(",")}`);
   await post("/api/resign", { gameId: pq2.gameId }, pqWhiteTok);
+  // Pré-lance no servidor: guardado fora da vez, jogado sozinho quando
+  // a vez volta; ilegal descartado; dá para cancelar; o adversário não vê.
+  const pm1 = await post("/api/queue", { timeControl: "none" }, t1);
+  const pm2 = await post("/api/queue", { timeControl: "none" }, t2);
+  check("pré-lance servidor: fila sem relógio casa partida para o teste", pm2.status === "matched" && pm2.gameId);
+  const pmGame0 = (await api(`/api/game?id=${pm2.gameId}`, { token: t1 })).game;
+  const pmWhiteTok = pmGame0.white.id === r1.profile.id ? t1 : t2;
+  const pmBlackTok = pmWhiteTok === t1 ? t2 : t1;
+  await post("/api/move", { gameId: pm2.gameId, from: "e2", to: "e4" }, pmWhiteTok);
+  // Fora da vez, as brancas guardam Ng1-f3 no servidor.
+  const pmSet = await post("/api/premove", { gameId: pm2.gameId, from: "g1", to: "f3" }, pmWhiteTok);
+  check("pré-lance servidor: guardado fora da vez e visível no estado (myPremove)", pmSet.game.myPremove?.from === "g1" && pmSet.game.myPremove?.to === "f3", `premove=${JSON.stringify(pmSet.game.myPremove)}`);
+  const pmHidden = (await api(`/api/game?id=${pm2.gameId}`, { token: pmBlackTok })).game;
+  check("pré-lance servidor: o adversário não vê o pré-lance guardado", pmHidden.myPremove == null);
+  // As pretas jogam e o pré-lance das brancas joga sozinho na mesma resposta.
+  const pmAfter = await post("/api/move", { gameId: pm2.gameId, from: "e7", to: "e5" }, pmBlackTok);
+  check("pré-lance servidor: jogado sozinho quando a vez volta (e7-e5 e Nf3 na mesma resposta)", pmAfter.game.moves.length === 3 && pmAfter.game.moves[2] === "Nf3" && pmAfter.game.turn === "b", `lances=${pmAfter.game.moves.join(",")}`);
+  // Agora é a vez das pretas: as brancas, fora da vez, tentam lances inválidos.
+  const pmBadDest = await post("/api/premove", { gameId: pm2.gameId, from: "b1", to: "b2" }, pmWhiteTok).then(() => false).catch(() => true);
+  check("pré-lance servidor: destino ilegal fora da vez é recusado (Cb1-b2, casa do peão)", pmBadDest);
+  const pmNotMine = await post("/api/premove", { gameId: pm2.gameId, from: "e5", to: "e4" }, pmWhiteTok).then(() => false).catch(() => true);
+  check("pré-lance servidor: peça do adversário é recusada", pmNotMine);
+  const pmSet2 = await post("/api/premove", { gameId: pm2.gameId, from: "b1", to: "c3" }, pmWhiteTok);
+  check("pré-lance servidor: segundo pré-lance guardado (Cb1-c3)", pmSet2.game.myPremove?.to === "c3");
+  const pmCancel = await post("/api/premove/cancel", { gameId: pm2.gameId }, pmWhiteTok);
+  check("pré-lance servidor: cancelar limpa o pré-lance guardado", pmCancel.game.myPremove == null);
+  const pmAfter2 = await post("/api/move", { gameId: pm2.gameId, from: "d7", to: "d5" }, pmBlackTok);
+  check("pré-lance servidor: cancelado não é jogado quando a vez volta", pmAfter2.game.moves.length === 4 && pmAfter2.game.moves[3] === "d5" && pmAfter2.game.turn === "w", `lances=${pmAfter2.game.moves.join(",")}`);
+  const pmOwnTurn = await post("/api/premove", { gameId: pm2.gameId, from: "d2", to: "d4" }, pmWhiteTok).then(() => false).catch(() => true);
+  check("pré-lance servidor: na própria vez é recusado (jogue o lance normalmente)", pmOwnTurn);
+  await post("/api/resign", { gameId: pm2.gameId }, pmWhiteTok);
+  // Pré-lance que fica ilegal na posição nova é descartado (Ruy Lopez:
+  // Bxc6 era legal, mas b7-b5 bloqueia a diagonal do bispo).
+  const pd1 = await post("/api/queue", { timeControl: "none" }, t1);
+  const pd2 = await post("/api/queue", { timeControl: "none" }, t2);
+  check("pré-lance descarte: fila sem relógio casa partida para o teste", pd2.status === "matched" && pd2.gameId);
+  const pdGame0 = (await api(`/api/game?id=${pd2.gameId}`, { token: t1 })).game;
+  const pdWhiteTok = pdGame0.white.id === r1.profile.id ? t1 : t2;
+  const pdBlackTok = pdWhiteTok === t1 ? t2 : t1;
+  const ruy = [["e2", "e4"], ["e7", "e5"], ["g1", "f3"], ["b8", "c6"], ["f1", "b5"], ["a7", "a6"], ["b5", "a4"], ["g8", "f6"], ["d2", "d3"]];
+  for (let i = 0; i < ruy.length; i++) {
+    await post("/api/move", { gameId: pd2.gameId, from: ruy[i][0], to: ruy[i][1] }, i % 2 === 0 ? pdWhiteTok : pdBlackTok);
+  }
+  const pdSet = await post("/api/premove", { gameId: pd2.gameId, from: "a4", to: "c6" }, pdWhiteTok);
+  check("pré-lance descarte: Bxc6 guardado fora da vez (legal agora)", pdSet.game.myPremove?.from === "a4" && pdSet.game.myPremove?.to === "c6");
+  const pdAfter = await post("/api/move", { gameId: pd2.gameId, from: "b7", to: "b5" }, pdBlackTok);
+  const pdWhiteAfter = (await api(`/api/game?id=${pd2.gameId}`, { token: pdWhiteTok })).game;
+  check("pré-lance descarte: b7-b5 bloqueia o bispo e o pré-lance é descartado", pdAfter.game.moves.length === 10 && pdAfter.game.moves[9] === "b5" && pdAfter.game.turn === "w" && pdWhiteAfter.myPremove == null, `lances=${pdAfter.game.moves.join(",")}`);
+  await post("/api/resign", { gameId: pd2.gameId }, pdWhiteTok);
+  // Página: botão de pré-lance visível, peças brancas com contorno
+  // forte e animação do lance por transform (mais fluida).
+  check("página: botão de pré-lance (ligar/desligar) existe na tela da partida", home.includes("premoveBtn") && home.includes("Pré-lance:"));
+  check("página: indicador de pré-lance guardado com botão de cancelar", home.includes("premoveCancel") && home.includes("joga sozinho quando for a sua vez"));
+  check("página: peças brancas com contorno forte (destaque nas casas claras)", home.includes("0 0 5px rgba(0,0,0,.8)"));
+  check("página: animação do lance por transform com easing (mais fluida)", home.includes("cubic-bezier(.25,.8,.3,1)") && home.includes("transition='transform .22s"));
 
   // Ranking: ponto verde de online e ritmo atual (partida ou fila).
   // Reutiliza jogadores já registados (u1–u5) para não passar dos 20

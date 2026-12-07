@@ -2,7 +2,14 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 419/419 testes passaram
+## Resultado: 436/436 testes passaram
+
+## Movimento fluido, peças brancas em destaque e pré-lance no servidor (2026-12-07)
+
+- Movimento mais fluido: a animação do lance novo passou de left/top (~180ms) para transform com easing (GPU, ~220ms, `cubic-bezier(.25,.8,.3,1)`) e agora anima também o próprio lance do jogador (antes só o do adversário animava; o nosso aparecia de salto). O fantasma do arrastar também segue o dedo por transform. `lastAnimKey` evita animar o mesmo lance duas vezes (lance otimista + resposta do servidor).
+- Peças brancas em destaque: o contorno passou de uma sombra fraca (`0 2px 3px #000`) para três camadas (`0 0 2px #000, 0 0 5px rgba(0,0,0,.8), 0 2px 4px rgba(0,0,0,.9)`) — a peça branca já não some nas casas claras. O desenho das peças e o tabuleiro não mudaram; o fantasma do arrastar e da animação usa a mesma cor da peça.
+- Pré-lance no servidor (`POST /api/premove`, `POST /api/premove/cancel`, `myPremove` no estado): fora da vez, o lance fica guardado no servidor e é jogado sozinho quando a vez volta, na mesma resposta do lance do adversário (vale online, torneios e arena — o caminho é o `/api/move`, o mesmo de todos). Se ficar ilegal na posição nova, é descartado. O adversário nunca vê o pré-lance. Contra o computador continua local, porque o computador responde logo. Na tela da partida há um botão visível "⏩ Pré-lance: ligado/desligado" (guardado no aparelho) e, com pré-lance guardado, um indicador "⏩ Pré-lance: e2 → e4 — joga sozinho quando for a sua vez." com botão "✕ Cancelar". O arrastar fora da vez também guarda o pré-lance mesmo que os lances legais ainda não tenham chegado (confere no servidor na hora de soltar).
+- Testes (+17): pré-lance guardado e visível (myPremove), escondido do adversário, jogado sozinho na mesma resposta (e7-e5 + Nf3), destino ilegal e peça do adversário recusados, cancelar limpa e não joga, na própria vez recusado, e descarte quando fica ilegal (Ruy Lopez: Bxc6 bloqueado por b7-b5); página com o botão de pré-lance, o indicador com cancelar, o contorno forte das brancas e a animação por transform.
 
 ## Elo por ritmo sem Elo global + migração do histórico (2026-12-07)
 
