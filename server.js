@@ -1313,25 +1313,56 @@ function hasActiveGame(playerId) {
 // ---------- Jogar contra o computador (treino, sem Elo) ----------
 // O computador é o Stockfish 16 de verdade (pacote npm `stockfish`,
 // WASM single-threaded, que viaja junto no deploy — nada é baixado em
-// tempo de execução no Render). Os 3 níveis limitam a força dele:
-// Fácil = skill 2 (joga como iniciante: lances plausíveis, mas erra
-// bastante), Médio = skill 10, Difícil = skill 20 (força total).
-// Se o Stockfish falhar por algum motivo, o motor próprio antigo
-// (botChooseMoveLocal, 1 lance + material) assume na hora, sem quebrar
-// o jogo. A Komodo não entra aqui: é uma engine comercial e paga, sem
-// versão livre e legal para embutir no app.
-const BOT_LEVELS = {
-  facil: { label: "Fácil" },
-  medio: { label: "Médio" },
-  dificil: { label: "Difícil" },
+// tempo de execução no Render). São 8 níveis, como no Lichess (1 a 8):
+// o nível 1 é muito fácil (um iniciante ganha) e o nível 8 é o
+// Stockfish no máximo. O Kaique achou os 3 níveis antigos fortes
+// demais (Fácil difícil, Médio muito difícil, Difícil super difícil),
+// por isso cada nível limita a força pela skill (0-20) + profundidade
+// da busca + frequência de erros (0-1: fração de lances em que o
+// computador joga um lance fraco, que perde pelo menos uma peça menor
+// em material depois da melhor resposta do adversário, em vez do
+// melhor lance do Stockfish). Só baixar a skill não
+// chega: o Stockfish com skill baixa continua a achar mates em 1 e a
+// comer peças penduradas — é a camada de erros que deixa os níveis
+// baixos fáceis de verdade.
+// Se o Stockfish falhar por algum motivo, o motor próprio
+// (botChooseMoveLocal) assume na hora, sem quebrar o jogo, com a mesma
+// escada de 8 níveis: 1-2 quase ao acaso, 3-4 ganancioso por
+// capturas/xeques, 5-8 busca de 2 lances por material + mate imediato
+// (com erros nos níveis 5-6). A Komodo não entra aqui: é uma engine
+// comercial e paga, sem versão livre e legal para embutir no app.
+export const BOT_LEVELS = {
+  1: { label: "Nível 1 · Iniciante", short: "Iniciante", skill: 0, depth: 3, errorRate: 0.5, timeoutMs: 8000 },
+  2: { label: "Nível 2 · Casual", short: "Casual", skill: 2, depth: 4, errorRate: 0.35, timeoutMs: 8000 },
+  3: { label: "Nível 3 · Amador", short: "Amador", skill: 5, depth: 5, errorRate: 0.25, timeoutMs: 10000 },
+  4: { label: "Nível 4 · Intermediário", short: "Intermediário", skill: 8, depth: 7, errorRate: 0.15, timeoutMs: 12000 },
+  5: { label: "Nível 5 · Avançado", short: "Avançado", skill: 11, depth: 8, errorRate: 0.08, timeoutMs: 12000 },
+  6: { label: "Nível 6 · Forte", short: "Forte", skill: 14, depth: 10, errorRate: 0.04, timeoutMs: 15000 },
+  7: { label: "Nível 7 · Expert", short: "Expert", skill: 17, depth: 12, errorRate: 0.01, timeoutMs: 15000 },
+  8: { label: "Nível 8 · Mestre", short: "Mestre", skill: 20, depth: 14, errorRate: 0, timeoutMs: 20000 },
 };
-// Força do Stockfish por nível: skill (0-20) + profundidade da busca.
-const SF_CONFIG = {
-  facil: { skill: 2, depth: 6, timeoutMs: 8000 },
-  medio: { skill: 10, depth: 10, timeoutMs: 12000 },
-  dificil: { skill: 20, depth: 14, timeoutMs: 20000 },
-};
-const PIECE_VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+// Força do Stockfish por nível — é a mesma tabela de BOT_LEVELS
+// (mantida com este nome para os testes lerem a força por nível).
+export const SF_CONFIG = BOT_LEVELS;
+// Nível do computador normalizado para 1-8: aceita número, texto
+// ("3"), e os nomes antigos ("facil"→1, "medio"→4, "dificil"→6 — os
+// valores recalibrados desses nomes). Jogos antigos guardados com os
+// nomes antigos continuam a jogar com a força certa. Inválido cai no
+// `fallback` (4, o meio da escada).
+export function normalizeBotLevel(level, fallback = 4) {
+  if (typeof level === "number" && Number.isInteger(level)) return Math.min(8, Math.max(1, level));
+  const s = String(level ?? "").trim().toLowerCase();
+  if (/^[1-8]$/.test(s)) return Number(s);
+  if (s === "facil" || s === "fácil") return 1;
+  if (s === "medio" || s === "médio") return 4;
+  if (s === "dificil" || s === "difícil") return 6;
+  return fallback;
+}
+export function botLevelLabel(level) { return BOT_LEVELS[normalizeBotLevel(level)].label; }
+// Valores das peças em centipawns (mesma unidade das tabelas PST abaixo);
+// em peões (1/3/3/5/9) a avaliação leve ficava cega a material, porque
+// um peão valia 1 e uma casa do PST valia até 50.
+const PIECE_VALUE = { p: 100, n: 300, b: 300, r: 500, q: 900, k: 0 };
 let sfEnginePromise = null;
 let sfDisabled = false; // só para testes: prova o fallback sem Stockfish
 function sfWaitFor(lines, pred, timeoutMs) {
@@ -1544,11 +1575,68 @@ export function analysisCacheKey(kind, id, sans, depth, engine) { return `${kind
 // Gancho só para testes: desliga/liga o Stockfish para provar o fallback.
 export function disableStockfishForTest() { sfDisabled = true; }
 export function enableStockfishForTest() { sfDisabled = false; }
+// Material em centipawns (peão=100 … dama=900) do ponto de vista
+// das brancas — a mesma unidade das tabelas de posição, por isso a
+// avaliação leve já não fica cega a material. Um lance fraco aqui é
+// o que perde pelo menos uma peça menor (300cp) em material.
+export function materialScoreFen(fen) {
+  const chess = new Chess(fen);
+  let s = 0;
+  for (const row of chess.board()) for (const sq of row) if (sq) s += (sq.color === "w" ? 1 : -1) * PIECE_VALUE[sq.type];
+  return s;
+}
+// Lance fraco (o "erro" do computador): um lance legal que perde pelo
+// menos uma peça menor (300cp) em material, depois da melhor
+// resposta do adversário — ex.: deixar uma peça pendurada para o
+// adversário comer, ou não comer uma peça dada. É assim que o nível 1
+// "entrega" peças de vez em quando e os níveis do meio deixam passar
+// táticas. Um mate dado nunca é fraco (o erro não estraga um mate em
+// 1). Sem lance fraco na posição (ex.: posição inicial, onde nada
+// está atacado), cai num lance legal aleatório, que também costuma
+// ser fraco. `random` é injetável para os testes serem determinísticos.
+export function botWeakMove(fen, random = Math.random) {
+  const chess = new Chess(fen);
+  const moves = chess.moves({ verbose: true });
+  if (!moves.length) return null;
+  const side = chess.turn();
+  // Valor de um lance para quem joga: o material que lhe sobra depois
+  // da melhor resposta do adversário (o adversário come o que ficar
+  // pendurado). O melhor lance maximiza isto.
+  const valueAfterReply = (m) => {
+    const c = new Chess(fen); c.move(m);
+    if (c.isCheckmate()) return 1000;
+    if (c.isStalemate() || c.isDraw() || c.isInsufficientMaterial() || c.isThreefoldRepetition()) return 0;
+    const after = materialScoreFen(c.fen());
+    let worst = side === "w" ? after : -after;
+    for (const r of c.moves({ verbose: true })) {
+      const c2 = new Chess(c.fen()); c2.move(r);
+      const e = materialScoreFen(c2.fen());
+      const v = side === "w" ? e : -e;
+      if (v < worst) worst = v;
+    }
+    return worst;
+  };
+  const scored = moves.map((m) => ({ m, v: valueAfterReply(m) }));
+  const best = Math.max(...scored.map((s) => s.v));
+  const weak = scored.filter((s) => best - s.v >= 300);
+  const pool = weak.length ? weak.map((s) => s.m) : moves;
+  const pick = pool[Math.floor(random() * pool.length)];
+  return { from: pick.from, to: pick.to, promotion: pick.promotion || undefined };
+}
 // O lance do computador: Stockfish primeiro; se falhar, motor próprio.
-export async function botChooseMove(fen, level) {
-  const cfg = SF_CONFIG[level] || SF_CONFIG.medio;
+// Por nível, com probabilidade errorRate o computador joga um lance
+// fraco (botWeakMove) em vez do melhor lance — é a camada de erros
+// que deixa o Fácil fácil de verdade. `opts.random` só existe para os
+// testes: com () => 0 o erro dispara sempre, com () => 0.99 nunca.
+export async function botChooseMove(fen, level, opts = {}) {
+  const cfg = BOT_LEVELS[normalizeBotLevel(level)];
+  const random = opts.random || Math.random;
   if (!sfDisabled) {
     try {
+      if (random() < cfg.errorRate) {
+        const weak = botWeakMove(fen, random);
+        if (weak) return { from: weak.from, to: weak.to, promotion: weak.promotion || "q" };
+      }
       const mv = await stockfishBestMove(fen, cfg);
       // Defesa: o lance tem de ser legal nesta posição; se não for, cai
       // no motor próprio em vez de quebrar o jogo.
@@ -1560,29 +1648,70 @@ export async function botChooseMove(fen, level) {
   return botChooseMoveLocal(fen, level);
 }
 // Motor próprio (fallback): Fácil aleatório, Médio ganancioso por
-// capturas/xeques, Difícil 1 lance por material + mate imediato.
-export function botChooseMoveLocal(fen, level) {
+// capturas/xeques, Difícil busca de 2 lances (o lance + a melhor
+// resposta do adversário) por material + posição, com mate imediato.
+// Mesma escada do Stockfish: o Fácil perde material, o Médio é
+// vencível, o Difícil é forte sem ser imbatível.
+// Busca local (negamax com poda alfa-beta), do ponto de vista de quem
+// joga na posição: mate de quem joga vale -MATE_SCORE, empate 0, e no
+// fundo da busca vale o material + posição (staticEvalChess).
+function botLocalSearch(fen, depth, alpha, beta) {
+  const chess = new Chess(fen);
+  if (chess.isCheckmate()) return -MATE_SCORE;
+  if (chess.isStalemate() || chess.isDraw() || chess.isInsufficientMaterial() || chess.isThreefoldRepetition()) return 0;
+  if (depth === 0) {
+    const s = staticEvalChess(chess);
+    return chess.turn() === "w" ? s : -s;
+  }
+  let best = -Infinity;
+  for (const m of chess.moves({ verbose: true })) {
+    const c = new Chess(fen); c.move(m);
+    const v = -botLocalSearch(c.fen(), depth - 1, -beta, -alpha);
+    if (v > best) best = v;
+    if (best > alpha) alpha = best;
+    if (alpha >= beta) break;
+  }
+  return best;
+}
+export function botChooseMoveLocal(fen, level, opts = {}) {
+  const lvl = normalizeBotLevel(level);
+  const cfg = BOT_LEVELS[lvl];
+  const random = opts.random || Math.random;
   const chess = new Chess(fen);
   const moves = chess.moves({ verbose: true });
   if (!moves.length) return null;
   const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
-  if (level === "facil") return pick(moves);
-  if (level === "medio") {
+  // Nível 1: joga ao acaso (erra muito, entrega peças).
+  if (lvl === 1) return pick(moves);
+  // Nível 2: quase ao acaso, mas come uma peça dada de vez em quando.
+  if (lvl === 2) {
+    const caps = moves.filter((m) => m.captured);
+    if (caps.length && Math.random() < 0.3) return pick(caps);
+    return pick(moves);
+  }
+  // Níveis 3-4: ganancioso por capturas e xeques (vencível).
+  if (lvl <= 4) {
     const caps = moves.filter((m) => m.captured);
     if (caps.length && Math.random() < 0.7) return pick(caps);
     const checks = moves.filter((m) => { const c = new Chess(fen); c.move(m); return c.isCheck(); });
     if (checks.length && Math.random() < 0.5) return pick(checks);
     return pick(moves);
   }
-  // Difícil: busca gananciosa de 1 lance (material + mate imediato).
-  const botColor = chess.turn();
+  // Níveis 5-8: busca de 2 lances por material + posição (mate imediato
+  // ganha sempre). O valor de cada lance é a melhor resposta do
+  // adversário negada: o adversário tenta minimizar o computador.
+  // Nos níveis 5-7, com probabilidade errorRate, joga um lance fraco
+  // em vez do melhor — a mesma camada de erros do Stockfish (o nível 8
+  // tem errorRate 0, por isso nunca erra aqui).
+  if (cfg.errorRate && random() < cfg.errorRate) {
+    const weak = botWeakMove(fen, random);
+    if (weak) return { from: weak.from, to: weak.to, promotion: weak.promotion || "q" };
+  }
   let best = -Infinity, bestMoves = [];
   for (const m of moves) {
     const c = new Chess(fen); c.move(m);
     if (c.isCheckmate()) return m;
-    let score = 0;
-    for (const row of c.board()) for (const sq of row) if (sq) score += (sq.color === "w" ? 1 : -1) * PIECE_VALUE[sq.type];
-    const v = botColor === "w" ? score : -score;
+    const v = -botLocalSearch(c.fen(), 1, -Infinity, Infinity);
     if (v > best) { best = v; bestMoves = [m]; } else if (v === best) bestMoves.push(m);
   }
   return pick(bestMoves);
@@ -1598,7 +1727,7 @@ function botGameOver(chess, moverColor) {
 function toBotState(bg, me) {
   const chess = new Chess(bg.fen);
   const clocks = bg.timeControl === "none" ? { whiteMs: null, blackMs: null } : liveClocks(bg, Date.now());
-  const botName = `Computador (${BOT_LEVELS[bg.level]?.label || "Médio"})`;
+  const botName = `Computador (${botLevelLabel(bg.level)})`;
   const hb = me ? bestRating(me) : null;
   const human = { id: me?.id ?? 0, name: me?.name ?? "Você", country: me?.country ?? "", rating: hb ? hb.rating : 1200, bestCategory: hb ? hb.category : null, title: me ? titleFor(hb.rating, me.name, me.founder) : null };
   const bot = { id: 0, name: botName, country: "", rating: 1200, title: null };
@@ -1608,7 +1737,7 @@ function toBotState(bg, me) {
     id: bg.id, kind: "bot", fen: bg.fen, moves: botMoves, fens: botFens, lastMove: botLastMove, status: bg.status,
     result: bg.result, endReason: bg.endReason, timeControl: bg.timeControl, variant: bg.variant || "padrao", variantRule: variantRuleText(bg.variant || "padrao"), checks: bg.checks || { white: 0, black: 0 }, casual: true,
     incrementMs: bg.incrementMs, whiteMs: clocks.whiteMs, blackMs: clocks.blackMs,
-    turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor: bg.playerColor, level: bg.level, levelLabel: BOT_LEVELS[bg.level]?.label || "Médio",
+    turn: chess.turn(), inCheck: chess.isCheck(), isCheckmate: chess.isCheckmate(), myColor: bg.playerColor, level: normalizeBotLevel(bg.level), levelLabel: botLevelLabel(bg.level),
     endgameType: bg.endgameType || null, endgameLabel: bg.endgameType ? ENDGAME_TYPES[bg.endgameType]?.label : null, endgameMoves: bg.endgameMoves ?? null, endgameMovesLeft: bg.endgameType ? Math.max(0, ENDGAME_MAX_MOVES - (bg.endgameMoves || 0)) : null, hintsUsed: bg.hintsUsed ?? 0,
     pockets: { white: [], black: [] }, drawOfferForMe: false, iOfferedDraw: false,
     rematchOfferForMe: false, rematchGameId: null, tournamentId: null,
@@ -2119,7 +2248,7 @@ const routes = {
     const actor = botActor({ body, headers });
     if (!actor.me && !actor.guestId) err("Faça login ou jogue sem cadastro.", 401);
     const me = actor.me;
-    const level = BOT_LEVELS[body.level] ? body.level : "medio";
+    const level = normalizeBotLevel(body.level);
     const variant = VARIANTS[body.variant || "padrao"] ? (body.variant || "padrao") : "padrao";
     let playerColor = body.color === "b" ? "b" : body.color === "w" ? "w" : (Math.random() < 0.5 ? "w" : "b");
     const tcKey = body.timeControl === "none" || !body.timeControl ? "none" : body.timeControl;
@@ -2457,8 +2586,8 @@ const routes = {
     const a = analyzeGame(initialFen, sans);
     const nameOf = (id) => playerById(id)?.name ?? "?";
     const ratingOf = (id) => { const p = playerById(id); return p ? bestRating(p).rating : 1200; };
-    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? ratingOf(botGame.playerId) : 1200 };
-    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? ratingOf(botGame.playerId) : 1200 };
+    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${botLevelLabel(botGame.level)})`, rating: botGame.playerColor === "w" ? ratingOf(botGame.playerId) : 1200 };
+    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${botLevelLabel(botGame.level)})`, rating: botGame.playerColor === "b" ? ratingOf(botGame.playerId) : 1200 };
     return { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: "Análise leve (material + posição, 1 lance + capturas), sem motor externo — uma estimativa, não uma análise de mestre." };
   },
   // --- Análise com Stockfish real (Lote A) ---
@@ -2505,8 +2634,8 @@ const routes = {
     }
     const nameOf = (id) => playerById(id)?.name ?? "?";
     const ratingOf = (id) => { const p = playerById(id); return p ? bestRating(p).rating : 1200; };
-    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "w" ? ratingOf(botGame.playerId) : 1200 };
-    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${BOT_LEVELS[botGame.level]?.label || "Médio"})`, rating: botGame.playerColor === "b" ? ratingOf(botGame.playerId) : 1200 };
+    const white = game ? { name: nameOf(game.whiteId), rating: ratingOf(game.whiteId) } : { name: botGame.playerColor === "w" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${botLevelLabel(botGame.level)})`, rating: botGame.playerColor === "w" ? ratingOf(botGame.playerId) : 1200 };
+    const black = game ? { name: nameOf(game.blackId), rating: ratingOf(game.blackId) } : { name: botGame.playerColor === "b" ? (playerById(botGame.playerId)?.name ?? "Você") : `Computador (${botLevelLabel(botGame.level)})`, rating: botGame.playerColor === "b" ? ratingOf(botGame.playerId) : 1200 };
     const out = { gameId: target.id, kind, result: target.result, endReason: target.endReason, white, black, ...a, note: a.engine === "stockfish" ? `Análise Stockfish 16 (profundidade ${depth}) — melhor lance e avaliação por posição.` : "Stockfish indisponível — análise leve (material + posição), com o melhor lance leve." };
     analysisCache.set(analysisCacheKey(kind, target.id, sans, depth, a.engine), out);
     if (analysisCache.size > 50) { const first = analysisCache.keys().next().value; analysisCache.delete(first); }
@@ -2696,7 +2825,7 @@ const routes = {
     if (!actor.me && !actor.guestId) err("Faça login ou jogue sem cadastro.", 401);
     const me = actor.me;
     const type = ENDGAME_TYPES[body.type] ? body.type : "rook";
-    const level = BOT_LEVELS[body.level] ? body.level : "facil";
+    const level = normalizeBotLevel(body.level, 2);
     const now = Date.now();
     const startFen = ENDGAME_TYPES[type].fen;
     const bg = { id: db.nextBotGameId++, playerId: me?.id ?? null, guestId: me ? null : actor.guestId, level, playerColor: "w", timeControl: "none", variant: "padrao", initialFen: startFen, checks: { white: 0, black: 0 }, initialMs: null, incrementMs: 0, fen: startFen, moves: "[]", status: "active", result: null, endReason: null, whiteMs: null, blackMs: null, turnStartedAt: now, createdAt: now, updatedAt: now, endgameType: type, endgameMoves: 0, hintsUsed: 0 };
@@ -2740,7 +2869,7 @@ const routes = {
     if (chess.turn() !== "w") err("Agora é a vez do computador — espera pela resposta.");
     let mv = null;
     try { mv = await stockfishBestMove(bg.fen, { skill: 20, depth: 10, timeoutMs: 12000 }); } catch { mv = null; }
-    if (!mv) mv = botChooseMoveLocal(bg.fen, "dificil");
+    if (!mv) mv = botChooseMoveLocal(bg.fen, 8);
     if (!mv) err("Sem lance possível.");
     const played = new Chess(bg.fen).move({ from: mv.from, to: mv.to, promotion: mv.promotion || "q" });
     const labels = { p: "Peão", n: "Cavalo", b: "Bispo", r: "Torre", q: "Dama", k: "Rei" };
