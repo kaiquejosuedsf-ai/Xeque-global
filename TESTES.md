@@ -2,7 +2,11 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 400/400 testes passaram
+## Resultado: 408/408 testes passaram
+
+## Limpeza de torneios terminados (2026-12-07) — apagar de 2 em 2 horas
+
+- Os torneios automáticos de hora em hora são 8 por hora e a maioria é cancelada por falta de jogadores — sem limpeza, acumulavam para sempre no Postgres/data.json e na memória. Agora, de 2 em 2 horas, o servidor apaga os torneios que já acabaram há pelo menos 2h (estado "encerrado" ou "cancelado") com as inscrições e as partidas terminadas deles; o resultado final fica visível um tempo para os jogadores verem a classificação e o campeão. Nunca apaga torneio em andamento, aberto para inscrição, que ainda vai começar, acabado há pouco tempo, sem data de fim conhecida, nem torneio com uma partida ainda a decorrer (uma arena encerrada pode ter partidas que começaram antes do fim — nesse caso o torneio fica até as partidas terminarem). A hora do fim passou a ser registada (`finishedAt`) quando o torneio é encerrado (fim de Suíço/Mata-mata/Todos contra todos, fim de arena) ou cancelado na hora cheia; para torneios antigos sem `finishedAt` usa-se `endsAt`, `startsAt` ou `createdAt`. A limpeza corre no temporizador de 2h, no arranque (limpa o que ficou de antes) e a cada leitura da aba Torneios — porque o plano free do Render dorme o processo e o temporizador não dispara enquanto dorme. Testes (+8): intervalo de 2h, torneio finalizado e cancelado há 2h+ apagados com inscrições e partidas, em andamento e com inscrições abertas mantidos, encerrado há pouco tempo e sem data mantidos, com partida ativa mantido com a partida, partida fora de torneio não tocada, nada para apagar devolve 0, e torneio cancelado na hora cheia com a hora do fim registada.
 
 ## Correção urgente (2026-12-07) — problemas novos do Treino não deixavam mexer as peças
 
