@@ -38,7 +38,7 @@ export const TIME_CONTROLS = {
 // Blitz, Rápidas, Clássico) — não existe Elo global. Cada partida só
 // muda o Elo do ritmo dela. A visão "Global" do Ranking e do Perfil
 // mostra o Elo MAIS FORTE do jogador, sempre com o ritmo marcado
-// (ex.: Blitz · 1813), e os títulos XMN–XGM são por esse Elo mais
+// (ex.: Blitz · 1813), e os títulos XMA–XGM são por esse Elo mais
 // forte (ver bestRating). Contas existentes começam com 1200 em cada
 // categoria (ver ensureRatings, chamado em normalizeDb); o histórico
 // antigo é reconstruído pela migração (ver migrateLegacyRatings).
@@ -241,6 +241,7 @@ const HONOR_TITLES = [
   { abbr: "XM", name: "Xeque Mestre", min: 2300 },
   { abbr: "XCM", name: "Xeque Candidato a Mestre", min: 2200 },
   { abbr: "XMN", name: "Xeque Mestre Nacional", min: 2100 },
+  { abbr: "XMA", name: "Xeque Mestre Amador", min: 2000 },
 ];
 const FOUNDER_RATING = 2500;
 // Doações: chave Pix do fundador, informada por ele para a aba Doações.
@@ -248,7 +249,7 @@ const DONATION_PIX_KEY = "a5db68b3-5472-4f6c-911a-3bda8db37e41";
 const DONATION_AMOUNTS = [2, 5, 10, 25];
 const isFounderName = (n) => String(n ?? "").trim().toLowerCase().replace(/_/g, "").includes("kaique");
 // Título pelo Elo que lhe passam (o Elo mais forte do jogador — ver
-// bestRating). XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500.
+// bestRating). XMA 2000 · XMN 2100 · XCM 2200 · XM 2300 · XMI 2400 · XGM 2500.
 // O fundador não ganha título automático: só tem XGM quem tem 2500 de Elo,
 // e a estrela "★ XGM" só aparece para quem restaurou o estatuto de fundador.
 export function titleFor(rating, name, founder = false) {

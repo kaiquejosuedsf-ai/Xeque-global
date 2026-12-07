@@ -700,7 +700,9 @@ try {
   const don = await api("/api/donations");
   check("doações: endpoint devolve chave Pix em formato UUID e valores R$2/5/10/25", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(don.pixKey || "") && JSON.stringify(don.amounts) === JSON.stringify([2, 5, 10, 25]));
   const home = await fetch(BASE + "/").then((r) => r.text());
-  check("ritmo: página guarda a escolha do ritmo/variante ao recriar os selects (não volta para Bullet)", home.includes("selTc===t.key") && home.includes("tcSel") && home.includes("onchange") && home.includes("Doações") && home.includes("pixKey"));
+  check("ritmo: aba Jogar tem grade de cartões de ritmo (tempo grande, ritmo embaixo), cartão selecionado em amarelo e clique guarda a escolha", home.includes('tc-grid') && home.includes('data-tc=') && home.includes('tc-card') && home.includes('.tc-card.sel') && home.includes('#f7c948') && home.includes('tcCardParts') && home.includes("saveSel('tc',selTc)") && home.includes('timeControl:selTc') && !home.includes('id="tcSel"'));
+  check("ritmo: grade cobre os 11 ritmos (Bullet 1+0/2+1, Blitz 3+0/3+2/5+0/5+3, Rápidas 10+5/15+10, Clássico 30+20/60+30 e Sem relógio)", ["'1+0'","'2+1'","'3+0'","'3+2'","'5+0'","'5+3'","'10+5'","'15+10'","'30+20'","'60+30'"].every(k=>home.includes(k+':')) && home.includes("key==='none'") && home.includes('Sem relógio'));
+  check("ritmo: escolha do ritmo/variante continua guardada ao recriar a tela (não volta para Bullet)", home.includes("selTc===t.key") && home.includes("varSel") && home.includes("onchange") && home.includes("Doações") && home.includes("pixKey"));
   check("tabuleiro: a cada 500ms só o relógio é atualizado por texto (tickClocks), sem recriar o tabuleiro", home.includes("tickClocks") && home.includes("setInterval(()=>{if((gameId||botGameId)&&game)tickClocks();},500)") && !home.includes("renderGame($('#app'));},500)"));
   check("pontinhos: destinos mostram bolinha na casa vazia e anel na captura, sem colorir a casa", home.includes('.sq.legal::after') && home.includes('.sq.legal.capture::after') && home.includes('border-radius:50%') && !home.includes('.sq.legal{box-shadow'));
   check("pontinhos: cliente separa capturas dos lances legais (legalCaptures)", home.includes('legalCaptures') && home.includes('captures||[]') && home.includes("capture':''"));
@@ -1237,7 +1239,9 @@ try {
   };
   migrateLegacyRatings(migLive);
   check("migração: partida que já atualizou o ritmo ao vivo não soma duas vezes", migLive.players[0].ratings.blitz === 1220, `blitz=${migLive.players[0].ratings.blitz}`);
-  check("título: XGM é pelo Elo mais forte (Blitz 2500), mesmo com o resto a 1200 — e 2099 não dá título", titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2500, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer")?.abbr === "XGM" && titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2099, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer") === null, `XGM com blitz 2500`);
+  check("título: XGM é pelo Elo mais forte (Blitz 2500), mesmo com o resto a 1200 — e 2099 dá XMA, 1999 não dá título", titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2500, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer")?.abbr === "XGM" && titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2099, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer")?.abbr === "XMA" && titleFor(bestRating({ ratings: { bullet: 1200, blitz: 1999, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer") === null, `XGM com blitz 2500`);
+  check("título: XMA a partir de 2000 de Elo mais forte (2000 dá XMA, 2100 dá XMN)", titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2000, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer")?.abbr === "XMA" && titleFor(bestRating({ ratings: { bullet: 1200, blitz: 2100, rapidas: 1200, classico: 1200 }, ratingGames: { bullet: 0, blitz: 40, rapidas: 0, classico: 0 } }).rating, "Qualquer")?.abbr === "XMN", `XMA 2000 / XMN 2100`);
+  check("paridade: ranking lista o título XMA 2000 nas Titulações", home.includes("['XMA','Xeque Mestre Amador',2000]"), `XMA na página`);
 
   // Partida casual na fila: não mexe em Elo nenhum nem em V/D, e fica
   // marcada como casual no histórico.
@@ -1357,6 +1361,18 @@ try {
   const newCatMv = newCatChess.move(newCat.solution[0]);
   const newCatSolve = await post("/api/puzzle-move", { puzzleId: newCat.id, moveIndex: 0, from: newCatMv.from, to: newCatMv.to }, t1);
   check("bug rush: problema NOVO do catálogo resolve pelo endpoint do tabuleiro (/api/puzzle-move, Qd8#)", newCatSolve.correct === true && newCatSolve.solved === true, `lance=${newCatMv.from}->${newCatMv.to}`);
+  // Promoção visual (Kaique: "em vez de digitar a letra, mostra as imagens
+  // das peças"): o prompt de letra sumiu; há um seletor com as 4 peças e
+  // cancelamento, usado pelo jogo, pelo pré-lance e pelo treino/Rush.
+  check("promoção visual: sem prompt de letra; seletor com as 4 peças (dama, torre, bispo, cavalo) e botão de cancelar", !homeA.includes("prompt('Promover") && homeA.includes("function askPromotion") && homeA.includes("data-promo=\"${p}\"") && homeA.includes("['q','r','b','n']") && homeA.includes("data-promo-cancel") && homeA.includes("Promover o peão para:"));
+  check("promoção visual: doMove espera a escolha antes de enviar; pré-lance e treino/Rush enviam a promoção escolhida", homeA.includes("promotion=await askPromotion") && homeA.includes("doMove(pm.from,pm.to,pm.promotion)") && homeA.includes("post('/api/premove',{gameId,from,to,promotion})") && homeA.includes("post('/api/puzzle-move',{puzzleId:puzzle.id,moveIndex:puzzleMoveIndex,from,to,promotion})") && homeA.includes("post('/api/training/session/move',{sessionId:tSession.id,from,to,promotion})"));
+  // Problema "Promoção e mate" (b8=Q+): a dama resolve; a torre não.
+  const promoQ = await post("/api/puzzle-move", { puzzleId: "mate-promocao-b8", moveIndex: 0, from: "b7", to: "b8", promotion: "q" }, t1);
+  check("promoção visual: problema de promoção resolve com dama (b8=Q+)", promoQ.correct === true && promoQ.playedSan === "b8=Q+", `san=${promoQ.playedSan}`);
+  const promoR = await post("/api/puzzle-move", { puzzleId: "mate-promocao-b8", moveIndex: 0, from: "b7", to: "b8", promotion: "r" }, t1);
+  check("promoção visual: problema de promoção não aceita torre (a solução é dama)", promoR.correct === false);
+  const promoUnit = playPuzzleMove(PUZZLES.find((p) => p.id === "mate-promocao-b8"), 0, "b7", "b8", "q");
+  check("promoção visual: playPuzzleMove com promoção 'q' é correto; sem promoção, o omisso é dama", promoUnit.correct === true && playPuzzleMove(PUZZLES.find((p) => p.id === "mate-promocao-b8"), 0, "b7", "b8").correct === true);
   // Pontuação do Rush (10 + 2 por acerto seguido), dificuldade do Streak
   // e pontos das Coordenadas (10 por acerto, -5 por erro, mínimo 0).
   check("lote B: Rush — 1º acerto vale 10, com 1 acerto seguido vale 12, com 4 vale 18", rushPointsForSolve(0) === 10 && rushPointsForSolve(1) === 12 && rushPointsForSolve(4) === 18);

@@ -92,6 +92,16 @@
   .mate-banner .mate-sub{font-size:16px;font-weight:700;color:#ffd9d9;margin-top:4px}
   table{border-collapse:collapse;width:100%} td,th{padding:5px 6px;border-bottom:1px solid #3a3733;text-align:left;font-size:14px}
   .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  /* Escolha de ritmo em cartões, como no chess.com: tempo grande e o
+     ritmo embaixo. Cartões compactos (vários por linha, 2-3 no celular)
+     e o selecionado em amarelo — é só tocar no cartão. */
+  .tc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;margin:8px 0}
+  .tc-card{background:#262421;border:2px solid #444;border-radius:8px;padding:10px 4px 8px;text-align:center;cursor:pointer;color:#ededed;font:inherit;margin:0}
+  .tc-card:hover{border-color:#7fa650}
+  .tc-card .tc-time{display:block;font-size:22px;font-weight:800;line-height:1.1}
+  .tc-card .tc-cat{display:block;font-size:13px;color:#aaa;margin-top:2px}
+  .tc-card.sel{border-color:#f7c948;background:#3a3220}
+  .tc-card.sel .tc-time,.tc-card.sel .tc-cat{color:#f7c948}
   .badge{display:inline-block;background:#8a6d1f;color:#fff;font-weight:700;font-size:12px;border-radius:6px;padding:2px 7px;margin-left:4px}
   .tabs{display:flex;gap:6px;margin:10px 0;flex-wrap:wrap}
   .tabs button.sec.on{background:#7fa650}
@@ -102,6 +112,17 @@
   .diff-facil{color:#8fce6e}.diff-medio{color:#e8c15a}.diff-dificil{color:#ff8080}
   .pw{position:relative;display:inline-block}.pw button{position:absolute;right:2px;top:2px;background:transparent;font-size:16px;padding:6px}
   .eye{cursor:pointer}
+  /* Promoção do peão: em vez de digitar a letra, o jogador toca na peça
+     que quer (dama, torre, bispo ou cavalo). O painel fica por cima do
+     tabuleiro, com as peças grandes na cor do jogador; tocar fora ou no
+     botão cancela sem mover o peão. */
+  .promo-overlay{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;padding:14px}
+  .promo-panel{background:#262421;border-radius:12px;padding:18px 14px;text-align:center;max-width:360px;width:100%}
+  .promo-panel h3{margin:0 0 12px}
+  .promo-pieces{display:flex;gap:8px;justify-content:center;margin-bottom:12px}
+  .promo-piece{flex:1;max-width:76px;background:#3d3a37;border:2px solid #555;border-radius:10px;font-size:56px;line-height:1.15;padding:8px 0;cursor:pointer}
+  .promo-piece:hover{border-color:#7fa650;background:#4a5240}
+  .promo-piece .lbl{display:block;font-size:12px;font-weight:700;color:#ededed;margin-top:2px}
 </style>
 </head>
 <body>
@@ -195,6 +216,9 @@ const post=(p,b)=>api(p,{method:'POST',body:JSON.stringify({...b,guestId,token})
 const fmt=ms=>{if(ms==null)return '—';ms=Math.max(0,ms);const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 const fmtCountdown=ms=>{ms=Math.max(0,ms);const s=Math.floor(ms/1000),m=Math.floor(s/60);if(m>=60)return Math.floor(m/60)+'h '+(m%60)+'min';if(m>0)return m+'min '+String(s%60).padStart(2,'0')+'s';return s+'s';};
 const tcLabel=k=>k==='none'?'Sem relógio':(lobby?.timeControls||[]).find(t=>t.key===k)?.label||k;
+// Partes do cartão de ritmo: tempo grande em cima, ritmo embaixo
+// (ex.: "3+0" / "Blitz"). "Sem relógio" mostra ∞ em cima.
+const tcCardParts=t=>{if(t.key==='none')return{big:'∞',small:'Sem relógio'};const cat=({'1+0':'Bullet','2+1':'Bullet','3+0':'Blitz','3+2':'Blitz','5+0':'Blitz','5+3':'Blitz','10+5':'Rápidas','15+10':'Rápidas','30+20':'Clássico','60+30':'Clássico'})[t.key]||'';return{big:t.label.split(' ').slice(1).join(' ')||t.label,small:cat};};
 const catLabel=c=>({bullet:'Bullet',blitz:'Blitz',rapidas:'Rápidas',classico:'Clássico'})[c]||c;
 // Assinatura do estado da partida/lobby: só redesenhar quando algo mudou de
 // verdade (lance novo, fim de partida, oferta...). O relógio é atualizado
@@ -262,7 +286,9 @@ function render(){
   // Jogar
   if(lobby) h+=`<h2>Saguão do Xeque Global</h2><p class="online">🟢 <b>${lobby.onlineCount}</b> ${lobby.onlineCount===1?'jogador online':'jogadores online'} agora</p><p class="muted">${lobby.waitingCount} na fila · ${lobby.liveGames.length} ao vivo</p>`;
   h+=`<div class="card"><b>${esc(profile.name)}</b> <span class="badge">${esc(profile.title?.label||'')}</span> ${profile.title?.founder?'· Fundador':''} · Elo ${profile.rating}${profile.bestCategory?` (${catLabel(profile.bestCategory)})`:''} · ${profile.wins}V ${profile.draws}E ${profile.losses}D<br><span class="muted">Bullet ${profile.ratings?.bullet??'—'} · Blitz ${profile.ratings?.blitz??'—'} · Rápidas ${profile.ratings?.rapidas??'—'} · Clássico ${profile.ratings?.classico??'—'}</span></div>`;
-  h+=`<div class="card"><h2>Jogar online</h2><div class="row"><label>Ritmo <select id="tcSel">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="varSel"><option value="padrao"${selVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selVar==='australiana'?' selected':''}>Australiana</option><option value="3check"${selVar==='3check'?' selected':''}>3-Check</option><option value="koth"${selVar==='koth'?' selected':''}>Rei do Centro</option></select></label><label title="Não vale Elo nem entra no ranking"><input type="checkbox" id="casualChk"> Partida casual (sem Elo)</label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${tcLabel(lobby.myTimeControl)}${lobby.myCasual?' · casual':''}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
+  const tcs=lobby?.timeControls||[];
+  if(tcs.length&&!tcs.some(t=>t.key===selTc)){selTc=tcs[0].key;saveSel('tc',selTc);}
+  h+=`<div class="card"><h2>Jogar online</h2><p class="muted">Escolha o ritmo — toque no cartão.</p><div class="tc-grid">${tcs.map(t=>{const p=tcCardParts(t);return `<button type="button" class="tc-card${selTc===t.key?' sel':''}" data-tc="${t.key}"><span class="tc-time">${esc(p.big)}</span><span class="tc-cat">${esc(p.small)}</span></button>`;}).join('')}</div><div class="row"><label>Variante <select id="varSel"><option value="padrao"${selVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selVar==='australiana'?' selected':''}>Australiana</option><option value="3check"${selVar==='3check'?' selected':''}>3-Check</option><option value="koth"${selVar==='koth'?' selected':''}>Rei do Centro</option></select></label><label title="Não vale Elo nem entra no ranking"><input type="checkbox" id="casualChk"> Partida casual (sem Elo)</label><button id="queueBtn">Entrar na fila</button></div><p id="qmsg">${lobby?(lobby.myStatus==='queued'?`Na fila (${tcLabel(lobby.myTimeControl)}${lobby.myCasual?' · casual':''}) — aguardando oponente… <button class="sec" id="leaveQ">Sair da fila</button>`:`${lobby.waitingCount} jogador(es) na fila.`):''}</p><span id="msg"></span></div>`;
   // Desafio direto: convidar um jogador pelo nome de usuário.
   const ch=lobby?.challenges||{incoming:[],outgoing:[]};
   h+=`<div class="card"><h2>⚔️ Desafio direto</h2><p class="muted">Desafie um amigo pelo nome de usuário — quem desafia joga de brancas. O desafio vale 5 minutos.</p><div class="row"><input id="chName" placeholder="Nome de usuário do amigo" maxlength="24" value="${esc(challengeName)}"><label>Ritmo <select id="chTc">${(lobby?.timeControls||[]).map(t=>`<option value="${t.key}"${selChTc===t.key?' selected':''}>${t.label}</option>`).join('')}</select></label><label>Variante <select id="chVar"><option value="padrao"${selChVar==='padrao'?' selected':''}>Padrão</option><option value="chess960"${selChVar==='chess960'?' selected':''}>Chess960</option><option value="australiana"${selChVar==='australiana'?' selected':''}>Australiana</option><option value="3check"${selChVar==='3check'?' selected':''}>3-Check</option><option value="koth"${selChVar==='koth'?' selected':''}>Rei do Centro</option></select></label><label title="Não vale Elo nem entra no ranking"><input type="checkbox" id="chCasual"> Casual (sem Elo)</label><button id="chBtn">Desafiar</button></div><span id="chMsg">${challengeMsg?esc(challengeMsg):''}</span>`;
@@ -273,16 +299,16 @@ function render(){
   if(lobby){
     if(lobby.liveGames.length)h+=`<div class="card"><h2>Partidas ao vivo</h2>${lobby.liveGames.map(g=>`<div class="row"><button class="sec" data-watch="${g.id}">${esc(g.whiteName)} x ${esc(g.blackName)}</button><span class="muted">${tcLabel(g.timeControl)} · ${g.variant||''} · ${g.moveCount} lances</span></div>`).join('')}</div>`;
     if(lobby.myRecent.length)h+=`<div class="card"><h2>Suas partidas recentes</h2><table>${lobby.myRecent.map(g=>`<tr><td>${esc(g.opponentName)}</td><td>${g.myColor==='w'?'Brancas':'Pretas'}</td><td>${g.result||''}</td><td>${g.casual?'casual':(g.delta==null?'':(g.delta>0?'+'+g.delta:g.delta)+' Elo')}</td><td>${tcLabel(g.timeControl)}</td><td><button class="sec" data-watch="${g.id}">Ver</button> <button class="sec" data-analyze="${g.id}">Analisar</button></td></tr>`).join('')}</table></div>`;
-    if(lobby.leaderboard.length){const TITLES=[['XMN','Xeque Mestre Nacional',2100],['XCM','Xeque Candidato a Mestre',2200],['XM','Xeque Mestre',2300],['XMI','Xeque Mestre Internacional',2400],['XGM','Xeque Grande Mestre',2500]];const nextTitle=TITLES.find(t=>profile.rating<t[2]);const progressTxt=nextTitle?`Você tem ${profile.rating} de Elo${profile.bestCategory?` (${catLabel(profile.bestCategory)})`:''} — faltam ${nextTitle[2]-profile.rating} pontos para o título de ${nextTitle[0]}.`:`Você já tem o título máximo, XGM.`;const rankBoard=(lobby.leaderboards&&lobby.leaderboards[rankCat])||lobby.leaderboard;const rankLabel=rankCat==='global'?'Global':rankCat==='bullet'?'Bullet':rankCat==='blitz'?'Blitz':rankCat==='rapidas'?'Rápidas':'Clássico';h+=`<div class="card"><h2>Ranking global do Xeque Global</h2><p class="muted">Os melhores jogadores do Xeque Global, com suas titulações ao lado do nome e do Elo. Os títulos são pelo seu Elo mais forte, sempre com o ritmo marcado.</p><div class="row">${[['global','Global'],['bullet','Bullet'],['blitz','Blitz'],['rapidas','Rápidas'],['classico','Clássico']].map(([k,l])=>`<button class="${rankCat===k?'':'sec'}" data-rank-cat="${k}">${l}</button>`).join('')}</div><p class="muted">Ranking: <b>${rankLabel}</b>${rankCat==='global'?' — o Elo mais forte de cada jogador, com o ritmo marcado.':' — rating da categoria.'}</p><table>${rankBoard.map((p,i)=>`<tr><td>${i+1}º</td><td>${p.online?'🟢 ':''}${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}${rankCat==='global'&&p.ratingCategory?` · ${catLabel(p.ratingCategory)}`:''}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td><td>${p.online?(p.currentRhythm?esc(p.currentRhythm):'online'):''}</td></tr>`).join('')}</table><p class="muted">🟢 online — o ritmo é a partida ou a fila atual.</p><h3>Titulações</h3><p class="muted">${TITLES.map(t=>`${t[0]} — ${t[1]} (a partir de ${t[2]} de Elo)`).join(' · ')}</p><p class="muted">${progressTxt}</p><button class="sec" id="editProfileBtn">Editar meu perfil</button></div>`;}
+    if(lobby.leaderboard.length){const TITLES=[['XMA','Xeque Mestre Amador',2000],['XMN','Xeque Mestre Nacional',2100],['XCM','Xeque Candidato a Mestre',2200],['XM','Xeque Mestre',2300],['XMI','Xeque Mestre Internacional',2400],['XGM','Xeque Grande Mestre',2500]];const nextTitle=TITLES.find(t=>profile.rating<t[2]);const progressTxt=nextTitle?`Você tem ${profile.rating} de Elo${profile.bestCategory?` (${catLabel(profile.bestCategory)})`:''} — faltam ${nextTitle[2]-profile.rating} pontos para o título de ${nextTitle[0]}.`:`Você já tem o título máximo, XGM.`;const rankBoard=(lobby.leaderboards&&lobby.leaderboards[rankCat])||lobby.leaderboard;const rankLabel=rankCat==='global'?'Global':rankCat==='bullet'?'Bullet':rankCat==='blitz'?'Blitz':rankCat==='rapidas'?'Rápidas':'Clássico';h+=`<div class="card"><h2>Ranking global do Xeque Global</h2><p class="muted">Os melhores jogadores do Xeque Global, com suas titulações ao lado do nome e do Elo. Os títulos são pelo seu Elo mais forte, sempre com o ritmo marcado.</p><div class="row">${[['global','Global'],['bullet','Bullet'],['blitz','Blitz'],['rapidas','Rápidas'],['classico','Clássico']].map(([k,l])=>`<button class="${rankCat===k?'':'sec'}" data-rank-cat="${k}">${l}</button>`).join('')}</div><p class="muted">Ranking: <b>${rankLabel}</b>${rankCat==='global'?' — o Elo mais forte de cada jogador, com o ritmo marcado.':' — rating da categoria.'}</p><table>${rankBoard.map((p,i)=>`<tr><td>${i+1}º</td><td>${p.online?'🟢 ':''}${esc(p.name)} ${p.title?`<span class="badge">${esc(p.title.label)}</span>`:''}</td><td>${esc(p.country)}</td><td>${p.rating}${rankCat==='global'&&p.ratingCategory?` · ${catLabel(p.ratingCategory)}`:''}</td><td>${p.wins}V ${p.draws}E ${p.losses}D</td><td>${p.online?(p.currentRhythm?esc(p.currentRhythm):'online'):''}</td></tr>`).join('')}</table><p class="muted">🟢 online — o ritmo é a partida ou a fila atual.</p><h3>Titulações</h3><p class="muted">${TITLES.map(t=>`${t[0]} — ${t[1]} (a partir de ${t[2]} de Elo)`).join(' · ')}</p><p class="muted">${progressTxt}</p><button class="sec" id="editProfileBtn">Editar meu perfil</button></div>`;}
   }
   app.innerHTML=h; bindTabs(); bindEyes();
   const epb=$('#editProfileBtn'); if(epb) epb.onclick=()=>{view='perfil';render();};
   document.querySelectorAll('[data-rank-cat]').forEach(b=>b.onclick=()=>{rankCat=b.dataset.rankCat;render();});
-  const tcSel=$('#tcSel'); if(tcSel) tcSel.onchange=(e)=>{selTc=e.target.value;saveSel('tc',selTc);};
+  document.querySelectorAll('[data-tc]').forEach(b=>b.onclick=()=>{selTc=b.dataset.tc;saveSel('tc',selTc);document.querySelectorAll('[data-tc]').forEach(x=>x.classList.toggle('sel',x===b));});
   const varSel=$('#varSel'); if(varSel) varSel.onchange=(e)=>{selVar=e.target.value;saveSel('var',selVar);};
   const chTc=$('#chTc'); if(chTc) chTc.onchange=(e)=>{selChTc=e.target.value;saveSel('chtc',selChTc);};
   const chVar=$('#chVar'); if(chVar) chVar.onchange=(e)=>{selChVar=e.target.value;saveSel('chvar',selChVar);};
-  const qb=$('#queueBtn'); if(qb) qb.onclick=async()=>{try{const r=await post('/api/queue',{timeControl:$('#tcSel').value,variant:$('#varSel').value,casual:$('#casualChk')?.checked||false});if(r.status==='matched')openGame(r.gameId);else refreshLobby();}catch(e){$('#msg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
+  const qb=$('#queueBtn'); if(qb) qb.onclick=async()=>{try{const r=await post('/api/queue',{timeControl:selTc,variant:$('#varSel').value,casual:$('#casualChk')?.checked||false});if(r.status==='matched')openGame(r.gameId);else refreshLobby();}catch(e){$('#msg').innerHTML='<span class="err">'+esc(e.message)+'</span>';}};
   const lq=$('#leaveQ'); if(lq) lq.onclick=async()=>{await post('/api/leave-queue',{});refreshLobby();};
   // Desafio direto
   const chName=$('#chName'); if(chName) chName.oninput=(e)=>{challengeName=e.target.value;};
@@ -444,8 +470,16 @@ async function onPuzzleSquare(sq){
   if(!puzzle)return;
   if(puzzleSelected){
     const from=puzzleSelected,to=sq;puzzleSelected=null;
+    // Problema com promoção: mostra as peças para escolher antes de
+    // enviar; cancelar deixa o peão onde está, sem enviar nada.
+    let promotion;
+    const pc=promotionPieceAt(puzzleFen,from,to);
+    if(pc){
+      promotion=await askPromotion(pc==='P'?'w':'b');
+      if(!promotion){render();return;}
+    }
     try{
-      const r=await post('/api/puzzle-move',{puzzleId:puzzle.id,moveIndex:puzzleMoveIndex,from,to});
+      const r=await post('/api/puzzle-move',{puzzleId:puzzle.id,moveIndex:puzzleMoveIndex,from,to,promotion});
       if(!r.correct){puzzleMsg=r.playedSan?`Lance ${r.playedSan} não é a solução. Tente de novo.`:'Lance inválido. Tente de novo.';render();return;}
       puzzleFen=r.fen;puzzleMoveIndex=r.nextMoveIndex;
       puzzleMsg=r.solved?'🎉 Problema resolvido!':`Correto! ${r.playedSan}${r.opponentSan?` — o adversário responde ${r.opponentSan}`:''}. Continue.`;
@@ -470,9 +504,17 @@ async function onSessionSquare(sq){
   if(!tSession||tSession.status!=='active')return;
   if(tSessionSelected){
     const from=tSessionSelected,to=sq; tSessionSelected=null;
+    // Problema com promoção no Rush/Streak: mostra as peças para
+    // escolher; cancelar não envia o lance e não conta erro.
+    let promotion;
+    const pc=promotionPieceAt(tSessionFen,from,to);
+    if(pc){
+      promotion=await askPromotion(pc==='P'?'w':'b');
+      if(!promotion){render();return;}
+    }
     const prevScore=tSession.score;
     try{
-      const r=await post('/api/training/session/move',{sessionId:tSession.id,from,to});
+      const r=await post('/api/training/session/move',{sessionId:tSession.id,from,to,promotion});
       tSession=r.session;
       if(r.correct==null){tSessionMsg='⏱ Tempo esgotado!';render();return;}
       if(!r.correct){tSessionMsg=r.playedSan?`Lance ${r.playedSan} não é a solução.${tSession.status==='finished'?' Fim do treino.':' Tente de novo.'}`:'Lance inválido. Tente de novo.';render();return;}
@@ -875,12 +917,46 @@ function applyMoveLocal(from,to,promotion){
 // Peça na casa, na posição ao vivo (não na posição revista).
 function pieceAt(sq){const b=fenBoard(game.fen);return b[8-(+sq[1])]['abcdefgh'.indexOf(sq[0])];}
 function isMyPiece(sq){const p=pieceAt(sq);return !!p&&(game.myColor==='w'?p===p.toUpperCase():p===p.toLowerCase());}
+// Promoção do peão: mostra as 4 peças para o jogador tocar/clicar,
+// em vez de digitar a letra (o prompt antigo). Devolve 'q'|'r'|'b'|'n'
+// ou null se cancelar (tocar fora, botão Cancelar ou Escape). O painel
+// vive no body, fora do #app, para sobreviver ao render() do tabuleiro.
+function askPromotion(color){
+  return new Promise(resolve=>{
+    const ov=document.createElement('div');
+    ov.className='promo-overlay';
+    const isW=color==='w';
+    const names={q:'Dama',r:'Torre',b:'Bispo',n:'Cavalo'};
+    ov.innerHTML=`<div class="promo-panel"><h3>Promover o peão para:</h3><div class="promo-pieces">${['q','r','b','n'].map(p=>`<button class="promo-piece ${isW?'w':'b'}" data-promo="${p}">${PIECES[isW?p.toUpperCase():p]}<span class="lbl">${names[p]}</span></button>`).join('')}</div><button class="sec" data-promo-cancel>✕ Cancelar</button></div>`;
+    let done=false;
+    const finish=v=>{if(done)return;done=true;document.removeEventListener('keydown',onKey,true);ov.remove();resolve(v);};
+    const onKey=e=>{if(e.key==='Escape')finish(null);};
+    document.addEventListener('keydown',onKey,true);
+    ov.addEventListener('click',e=>{
+      const btn=e.target.closest('[data-promo]');
+      if(btn){finish(btn.dataset.promo);return;}
+      if(e.target.closest('[data-promo-cancel]')||e.target===ov)finish(null);
+    });
+    document.body.appendChild(ov);
+  });
+}
+// Peão na última casa? Devolve a peça do tabuleiro (ou 'P'/'p') para
+// saber se o lance é uma promoção — vale para o jogo, o treino e o Rush.
+function promotionPieceAt(fen,from,to){
+  const b=fenBoard(fen);
+  const pc=b[8-(+from[1])]['abcdefgh'.indexOf(from[0])];
+  if((pc==='P'&&to[1]==='8')||(pc==='p'&&to[1]==='1'))return pc;
+  return null;
+}
 // Executa um lance (clique, arrastar ou pré-lance): mostra na hora
 // (otimista) e confirma no servidor; se o servidor recusar, repõe.
-async function doMove(from,to){
+async function doMove(from,to,promotion){
   selected=null;legal=[];legalCaptures=[];
-  let promotion;const piece=pieceAt(from);
-  if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){promotion=(prompt('Promover para: q (dama), r (torre), b (bispo) ou n (cavalo)?','q')||'q').toLowerCase();if(!'qrbn'.includes(promotion))promotion='q';}
+  const piece=pieceAt(from);
+  if(promotion===undefined&&((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1'))){
+    promotion=await askPromotion(piece==='P'?'w':'b');
+    if(!promotion){render();return;}
+  }
   // O próprio lance também desliza: a peça anima da origem ao destino
   // (antes só o lance do adversário animava; o nosso aparecia de salto).
   if(applyMoveLocal(from,to,promotion)){pendingMove=from+to;moveAnim={from,to,pc:promotion?(piece==='P'?promotion.toUpperCase():promotion.toLowerCase()):piece};render();}
@@ -892,10 +968,18 @@ async function doMove(from,to){
 // aparelho. Desligado, não guarda nada e avisa.
 async function setPremove(from,to){
   if(!premoveOn){const m=$('#msg');if(m)m.innerHTML='<span class="muted">Pré-lance desligado — ligue o pré-lance para jogar fora da vez.</span>';selected=null;legal=[];legalCaptures=[];render();return;}
-  if(game.kind==='bot'||game.endgameType){premove={from,to};selected=null;legal=[];legalCaptures=[];render();return;}
+  // Pré-lance de peão para a última casa: escolhe a peça já agora, para
+  // o servidor jogar o pré-lance com a promoção certa quando a vez voltar.
+  let promotion;
+  const piece=pieceAt(from);
+  if((piece==='P'&&to[1]==='8')||(piece==='p'&&to[1]==='1')){
+    promotion=await askPromotion(piece==='P'?'w':'b');
+    if(!promotion){selected=null;legal=[];legalCaptures=[];render();return;}
+  }
+  if(game.kind==='bot'||game.endgameType){premove={from,to,promotion};selected=null;legal=[];legalCaptures=[];render();return;}
   try{
-    const r=await post('/api/premove',{gameId,from,to});
-    game=r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);premove={from,to,server:true};selected=null;legal=[];legalCaptures=[];render();
+    const r=await post('/api/premove',{gameId,from,to,promotion});
+    game=r.game;fetchedAt=Date.now();lastGameSig=gameSig(game);premove={from,to,promotion,server:true};selected=null;legal=[];legalCaptures=[];render();
   }catch(e){const m=$('#msg');if(m)m.innerHTML='<span class="err">'+esc(e.message)+'</span>';selected=null;legal=[];legalCaptures=[];render();}
 }
 async function cancelPremove(){
@@ -914,7 +998,7 @@ async function maybePlayPremove(){
   const pm=premove;premove=null;
   try{
     const r=await api(game.kind==='bot'?`/api/legal?botGameId=${botGameId}&from=${pm.from}`:`/api/legal?id=${gameId}&from=${pm.from}`);
-    if(r.moves.includes(pm.to))await doMove(pm.from,pm.to);
+    if(r.moves.includes(pm.to))await doMove(pm.from,pm.to,pm.promotion);
     else render();
   }catch{render();}
 }
