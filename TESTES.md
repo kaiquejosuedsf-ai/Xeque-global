@@ -4,6 +4,8 @@ Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
 ## Resultado: 473/473 testes passaram
 
+- Título novo XMA — Xeque Mestre Amador, a partir de 2000 de Elo (pedido do Kaique, 2026-12-07). A escada passa a ser: XMA 2000, XMN 2100, XCM 2200, XM 2300, XMI 2400, XGM 2500. O título continua a ser pelo Elo mais forte do jogador entre os ritmos (sem Elo global). Atualizado em todo o lado: `HONOR_TITLES` no servidor (`titleFor`), cartões de Titulações do Ranking (e a linha de progresso passa a apontar para o XMA como próximo título abaixo de 2000), Perfil e chat (usam o título do servidor). Testes: 2000–2099 dá XMA, 1999 não dá título, 2100 dá XMN, e a página lista o XMA nas Titulações.
+
 - Promoção visual do peão (pedido do Kaique, 2026-12-07): em vez de digitar a letra num `prompt`, o jogador toca na peça que quer — dama, torre, bispo ou cavalo, com a imagem (glifo) na cor dele, num painel por cima do tabuleiro; tocar fora, Escape ou o botão ✕ Cancelar cancela sem mover o peão. Vale para partidas online, contra o computador, torneios, arena, treino de finais e problemas/Rush/Streak (o pré-lance de promoção também escolhe a peça já ao guardar). Testes (+9, 464→473): página sem `prompt` de promoção e com o seletor das 4 peças; `doMove` espera a escolha; pré-lance e treino/Rush enviam a promoção escolhida; problema "Promoção e mate" resolve com dama (b8=Q+) e recusa torre; `playPuzzleMove` com 'q' e com o omisso (dama).
 
 ## Grade de cartões de ritmo na aba Jogar (2026-12-07)
