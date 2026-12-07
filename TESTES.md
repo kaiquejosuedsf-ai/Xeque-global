@@ -2,7 +2,12 @@
 
 Rodados localmente com `npm start` + `npm test` (arquivo `test.js`).
 
-## Resultado: 395/395 testes passaram
+## Resultado: 400/400 testes passaram
+
+## Correção urgente (2026-12-07) — problemas novos do Treino não deixavam mexer as peças
+
+- Causa: no Puzzle Rush e no Streak, o tabuleiro usa o atributo `data-ssq` nas casas, mas a ligação do clique lia `el.dataset.sq` — sempre `undefined`. Cada clique era tratado como "selecionar nada": nenhuma casa ficava marcada e nenhum lance chegava ao servidor. As peças não se mexiam no Rush nem no Streak. O servidor estava certo (a API aceitava os lances) e os problemas do catálogo (antigos e novos) já funcionavam — o clique deles lê `dataset.psq`, e as Coordenadas leem `dataset.csq`.
+- Correção: a ligação passou a ler `el.dataset.ssq` (`public/index.html`). Testes novos (+5): problema novo do catálogo resolve por `/api/puzzle-move` (Qd8# no "mate-dama-d8"); o Rush sorteia problemas novos dos 20 do Lote B e um deles resolve dentro da sessão; a página liga o clique do Rush/Streak a `dataset.ssq` e não a `dataset.sq`; cada tabuleiro de treino lê o seu próprio atributo (psq/ssq/csq).
 
 ## Lote B (2026-12-07) — Puzzle Rush/Streak + 20 problemas novos, Treino de Coordenadas, Treino de Finais
 

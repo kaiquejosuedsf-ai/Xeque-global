@@ -383,7 +383,7 @@ function renderTraining(app,h){
     app.innerHTML=h; bindTabs();
     document.querySelectorAll('[data-sub]').forEach(x=>x.onclick=()=>{subTreino=x.dataset.sub;puzzle=null;render();});
     const sb=$('#startSessionBtn'); if(sb)sb.onclick=()=>startTrainingSession(kind);
-    document.querySelectorAll('[data-ssq]').forEach(el=>el.onclick=()=>onSessionSquare(el.dataset.sq));
+    document.querySelectorAll('[data-ssq]').forEach(el=>el.onclick=()=>onSessionSquare(el.dataset.ssq));
     const hb=$('#hintSessionBtn'); if(hb)hb.onclick=async()=>{try{const r=await api(`/api/puzzle-hint?puzzleId=${tSession.puzzle.id}&moveIndex=${tSession.moveIndex}`);tSessionMsg=`Dica: mova ${r.pieceLabel} de ${r.from} para ${r.to}.`;render();}catch{tSessionMsg='Não foi possível mostrar a dica.';render();}};
     const qb=$('#quitSessionBtn'); if(qb)qb.onclick=()=>startTrainingSession(kind);
     return;

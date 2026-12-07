@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages, PUZZLES, validatePuzzleSolution, playPuzzleMove, rushPointsForSolve, streakDifficulty, coordinatesScore, createTrainingSession, finishTrainingSession, trainingSessionPublic, endgameStatusAfterMove, RUSH_DURATION_MS, RUSH_MAX_MISTAKES, ENDGAME_MAX_MOVES, COORDINATES_DURATIONS, ENDGAME_TYPES } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages, PUZZLES, validatePuzzleSolution, playPuzzleMove, rushPointsForSolve, streakDifficulty, coordinatesScore, createTrainingSession, finishTrainingSession, trainingSessionPublic, endgameStatusAfterMove, RUSH_DURATION_MS, RUSH_MAX_MISTAKES, ENDGAME_MAX_MOVES, COORDINATES_DURATIONS, ENDGAME_TYPES, pruneOldTournaments, TOURNAMENT_CLEANUP_MS } from "./server.js";
 import { Chess } from "chess.js";
 import fs from "node:fs";
 import WebSocket from "ws";
@@ -522,6 +522,39 @@ try {
   check("hora em hora: os 8 têm os ritmos/variantes certos (inclui Blitz 3+0 e a arena 3+0)", autoHourly.map((t) => t.timeControl + "/" + t.variant).sort().join(",") === "1+0/padrao,10+5/padrao,3+0/padrao,3+0/padrao,3+2/chess960,3+2/padrao,5+0/australiana,5+0/padrao");
   const hourlyJoin = await post("/api/tournaments/join", { tournamentId: autoHourly[0].id }, t2);
   check("hora em hora: dá para se inscrever num torneio de hora em hora", hourlyJoin.tournament.players.includes(r2.profile.id));
+
+  // Limpeza de torneios terminados (de 2 em 2 horas): apaga os que já
+  // acabaram há pelo menos 2h (encerrado/cancelado) com as inscrições e
+  // as partidas terminadas; nunca apaga torneio em andamento, aberto
+  // para inscrição, que ainda vai começar, acabado há pouco tempo, nem
+  // com partida ainda a decorrer.
+  check("limpeza: intervalo de 2 em 2 horas", TOURNAMENT_CLEANUP_MS === 2 * 3600000);
+  const nowPrune = Date.now();
+  const fakePrune = {
+    tournaments: [
+      { id: 1, name: "Encerrado há 3h", format: "suico", status: "encerrado", players: [1, 2], finishedAt: nowPrune - 3 * 3600000, createdAt: nowPrune - 4 * 3600000 },
+      { id: 2, name: "Cancelado há 3h", format: "suico", status: "cancelado", players: [1], finishedAt: nowPrune - 3 * 3600000, createdAt: nowPrune - 4 * 3600000 },
+      { id: 3, name: "Em andamento", format: "suico", status: "em-andamento", players: [1, 2], createdAt: nowPrune - 3600000 },
+      { id: 4, name: "Inscrições abertas", format: "suico", status: "inscricoes", players: [1], startsAt: nowPrune + 3600000, createdAt: nowPrune - 60000 },
+      { id: 5, name: "Encerrado há 10 min", format: "arena", status: "encerrado", players: [1, 2], endsAt: nowPrune - 600000, finishedAt: nowPrune - 600000, createdAt: nowPrune - 3600000 },
+      { id: 6, name: "Arena encerrada c/ partida ativa", format: "arena", status: "encerrado", players: [1, 2], finishedAt: nowPrune - 3 * 3600000, createdAt: nowPrune - 4 * 3600000 },
+      { id: 7, name: "Encerrado sem datas", format: "suico", status: "encerrado", players: [1] },
+    ],
+    games: [
+      { id: 11, tournamentId: 1, status: "finished" },
+      { id: 12, tournamentId: 2, status: "finished" },
+      { id: 13, tournamentId: 3, status: "finished" },
+      { id: 14, tournamentId: 6, status: "active" },
+      { id: 15, tournamentId: null, status: "finished" },
+    ],
+  };
+  check("limpeza: torneio finalizado e cancelado há 2h+ são apagados com as inscrições e as partidas deles", pruneOldTournaments(fakePrune, nowPrune) === 2 && fakePrune.tournaments.length === 5 && !fakePrune.tournaments.some((t) => t.id === 1 || t.id === 2) && !fakePrune.games.some((g) => g.id === 11 || g.id === 12), `apagados=2 restam=${fakePrune.tournaments.length}`);
+  check("limpeza: torneio em andamento e com inscrições abertas são mantidos", fakePrune.tournaments.some((t) => t.id === 3) && fakePrune.tournaments.some((t) => t.id === 4) && fakePrune.games.some((g) => g.id === 13));
+  check("limpeza: torneio encerrado há pouco tempo e sem data de fim são mantidos", fakePrune.tournaments.some((t) => t.id === 5) && fakePrune.tournaments.some((t) => t.id === 7));
+  check("limpeza: torneio com partida ainda a decorrer é mantido com a partida", fakePrune.tournaments.some((t) => t.id === 6) && fakePrune.games.some((g) => g.id === 14));
+  check("limpeza: partida fora de torneio não é tocada", fakePrune.games.some((g) => g.id === 15));
+  check("limpeza: nada para apagar devolve 0 e não muda nada", pruneOldTournaments(fakePrune, nowPrune) === 0 && fakePrune.tournaments.length === 5);
+  check("limpeza: torneio cancelado na hora cheia fica com a hora do fim registada", fakeSettle.tournaments.slice(1, 7).every((t) => t.finishedAt != null));
   const lobbyTc2 = await api("/api/lobby", { token: t1 });
   check("ritmo novo: Blitz 3+0 na lista de ritmos (o que mais jogam)", lobbyTc2.timeControls.some((t) => t.key === "3+0" && t.label === "Blitz 3+0"));
 
@@ -1122,6 +1155,14 @@ try {
   const badPuzzles = PUZZLES.map((p) => ({ id: p.id, ...validatePuzzleSolution(p) })).filter((r) => !r.ok);
   check("lote B: todos os 32 problemas passam na verificação chess.js (lance legal, mate quando é mate, captura quando é tática)", badPuzzles.length === 0, badPuzzles.length ? badPuzzles.map((b) => `${b.id}: ${b.errors.join("; ")}`).join(" | ") : "32/32 ok");
   check("lote B: os 20 novos cobrem mate em 1/2, garfos, espetos, cravadas e sacrifícios", ["mate-dama-d8", "mate-torre-a8", "mate-dama-e8", "mate-cavalo-f6", "mate-bispo-f7", "mate-dama-b6", "mate-dama-h6", "mate-torre-a8-2", "mate-dama-a6", "mate-promocao-b8", "garfo-cavalo-d6", "garfo-peao-e5", "garfo-cavalo-dama", "espeto-torre-a6", "espeto-bispo-b3", "cravada-cavalo-c6", "cravada-bispo-a6", "sac-bisbo-f7", "sac-torre-e8", "sac-torre-a8"].every((id) => PUZZLES.some((p) => p.id === id)));
+  // Bug 2026-12-07 (Kaique: "os problemas novos não deixam mexer as
+  // peças"): um problema NOVO resolve pelo mesmo endpoint que o tabuleiro
+  // usa — prova que o servidor aceita o lance do problema novo.
+  const newCat = PUZZLES.find((p) => p.id === "mate-dama-d8");
+  const newCatChess = new Chess(newCat.fen);
+  const newCatMv = newCatChess.move(newCat.solution[0]);
+  const newCatSolve = await post("/api/puzzle-move", { puzzleId: newCat.id, moveIndex: 0, from: newCatMv.from, to: newCatMv.to }, t1);
+  check("bug rush: problema NOVO do catálogo resolve pelo endpoint do tabuleiro (/api/puzzle-move, Qd8#)", newCatSolve.correct === true && newCatSolve.solved === true, `lance=${newCatMv.from}->${newCatMv.to}`);
   // Pontuação do Rush (10 + 2 por acerto seguido), dificuldade do Streak
   // e pontos das Coordenadas (10 por acerto, -5 por erro, mínimo 0).
   check("lote B: Rush — 1º acerto vale 10, com 1 acerto seguido vale 12, com 4 vale 18", rushPointsForSolve(0) === 10 && rushPointsForSolve(1) === 12 && rushPointsForSolve(4) === 18);
@@ -1172,6 +1213,19 @@ try {
   check("lote B: Rush — melhor resultado fica guardado (3 problemas, 32 pontos)", rushBest?.solved === 3 && rushBest?.score === 32, `melhor=${JSON.stringify(rushBest)}`);
   const meBest = (await api("/api/me", { token: t1 })).profile;
   check("lote B: Rush — o perfil também mostra o melhor Rush", meBest.bestRush?.solved === 3 && meBest.bestRush?.score === 32);
+  // Bug 2026-12-07: o Rush sorteia dos 32 problemas — garante que um
+  // problema NOVO (dos 20 do Lote B, índices 12..31 do acervo) também
+  // se resolve dentro da sessão, pelo endpoint do tabuleiro da sessão.
+  let rushNewSession = null;
+  for (let n = 0; n < 10 && !rushNewSession; n++) {
+    const s = await post("/api/training/session/start", { kind: "rush" }, t1);
+    if (PUZZLES.slice(12).some((p) => p.id === s.session.puzzle.id)) rushNewSession = s.session;
+  }
+  check("bug rush: o Rush sorteia problemas novos (dos 20 do Lote B)", !!rushNewSession, `problema=${rushNewSession?.puzzle?.id}`);
+  if (rushNewSession) {
+    const rushNewSolve = await solvePuzzleViaSession(rushNewSession.id, rushNewSession.puzzle.id);
+    check("bug rush: problema NOVO resolve dentro do Rush (lance na sessão)", rushNewSolve.solved === true && rushNewSolve.session.solved >= 1, `problema=${rushNewSession.puzzle.id} solved=${rushNewSolve.session.solved}`);
+  }
   const streakStart = await post("/api/training/session/start", { kind: "streak" }, t1);
   check("lote B: Streak começa sem relógio com um problema fácil", streakStart.session?.kind === "streak" && streakStart.session?.status === "active" && streakStart.session?.remainingMs === null && streakStart.session?.puzzle?.difficulty === "facil");
   const streakId = streakStart.session.id;
@@ -1214,6 +1268,13 @@ try {
   check("lote B: Finais — desistir do treino de finais funciona (como no jogo contra o computador)", endResign.botGame?.status === "finished" && endResign.botGame?.endReason === "resign");
   check("lote B: página tem as abas de treino Rush, Streak, Coordenadas e Finais", home.includes("Puzzle Rush") && home.includes("Puzzle Streak") && home.includes("Coordenadas") && home.includes("Treino de finais") && home.includes("data-sub"));
   check("lote B: página tem o Rush/Streak com relógio, erros, pontos e recorde", home.includes("startSessionBtn") && home.includes("rushTimer") && home.includes("onSessionSquare") && home.includes("Seus recordes de treino") && home.includes("3 erros e acaba") && home.includes("primeiro erro"));
+  // Bug 2026-12-07 (Kaique: "os problemas novos não deixam mexer as
+  // peças"): o tabuleiro do Rush/Streak usa data-ssq, mas o clique lia
+  // el.dataset.sq — sempre undefined, por isso nenhum lance chegava ao
+  // servidor e as peças não se mexiam. O catálogo (data-psq) e as
+  // Coordenadas (data-csq) já estavam certos; trava os três.
+  check("bug rush: o clique no tabuleiro do Rush/Streak lê a casa certa (data-ssq -> dataset.ssq)", home.includes("onSessionSquare(el.dataset.ssq)") && !home.includes("onSessionSquare(el.dataset.sq)"));
+  check("bug rush: cada tabuleiro de treino lê o seu próprio atributo (psq/ssq/csq)", home.includes("onPuzzleSquare(el.dataset.psq)") && home.includes("onCoordSquare(el.dataset.csq)") && home.includes("data-ssq=\"${sq}\""));
   check("lote B: página tem as Coordenadas com casas marcadas, tempo de 30/60s e pontos por acerto", home.includes("startCoordBtn") && home.includes("coordTimer") && home.includes("coord-all") && home.includes("coordDur") && home.includes("Clique na casa:") && home.includes("+10 pontos"));
   check("lote B: página tem os Finais com tipo/nivel, contador de 50 lances e dica do motor", home.includes("startEndBtn") && home.includes("endType") && home.includes("endgameMovesLeft") && home.includes("50 lances") && home.includes("hintEndBtn") && home.includes("endgame/hint") && home.includes("endgame/move"));
   check("lote B: página mostra o total do acervo com o tamanho real (32) e não fixo em 12", home.includes("training.catalog.length") && !home.includes("totalSolved}/12"));

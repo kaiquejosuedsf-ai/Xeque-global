@@ -879,7 +879,7 @@ function updateTournamentAfterGame(game) {
     sw.wins += r.whiteWins; sw.streak = r.whiteStreak;
     sb.wins += r.blackWins; sb.streak = r.blackStreak;
     // Fim da arena? Senão, emparelha logo os jogadores livres.
-    if (t.endsAt && Date.now() >= t.endsAt) finishArena(t);
+    if (t.endsAt && Date.now() >= t.endsAt) finishArena(t, Date.now());
     else pairArenaGames(t);
     save();
     return;
@@ -896,9 +896,9 @@ function updateTournamentAfterGame(game) {
     const alive = t.players.filter((id) => !(t.eliminated || []).includes(id));
     const totalRounds = t.format === "mata-mata" ? Math.ceil(Math.log2(Math.max(2, t.players.length))) : t.format === "round-robin" ? t.players.length - 1 : 3;
     if (t.format === "mata-mata" && alive.length <= 1) {
-      t.status = "encerrado"; t.championId = alive[0] ?? null;
+      t.status = "encerrado"; t.finishedAt = Date.now(); t.championId = alive[0] ?? null;
     } else if (t.currentRound >= totalRounds) {
-      t.status = "encerrado";
+      t.status = "encerrado"; t.finishedAt = Date.now();
       t.championId = [...t.players].sort((a, b) => (t.standings[b] || 0) - (t.standings[a] || 0))[0] ?? null;
     } else if (t.format === "mata-mata") {
       // Próxima rodada só com os classificados.
@@ -929,8 +929,9 @@ export function arenaStandings(t) {
   return [...t.players].map((id) => ({ id, points: t.standings[id] || 0, wins: t.arenaStats?.[id]?.wins || 0, streak: t.arenaStats?.[id]?.streak || 0 }))
     .sort((a, b) => b.points - a.points || b.wins - a.wins);
 }
-function finishArena(t) {
+function finishArena(t, nowMs = Date.now()) {
   t.status = "encerrado";
+  t.finishedAt = nowMs;
   t.championId = arenaStandings(t)[0]?.id ?? null;
 }
 // Emparelha os jogadores livres da arena (sem partida ativa, sem pausa):
@@ -980,7 +981,7 @@ export function settleArenas(state = db, nowMs = Date.now()) {
   let changed = false;
   for (const t of state.tournaments) {
     if (t.format !== "arena") continue;
-    if (t.status === "em-andamento" && t.endsAt && nowMs >= t.endsAt) { finishArena(t); changed = true; }
+    if (t.status === "em-andamento" && t.endsAt && nowMs >= t.endsAt) { finishArena(t, nowMs); changed = true; }
     else if (t.status === "em-andamento") { if (pairArenaGames(t, state, nowMs) > 0) changed = true; }
   }
   return changed;
@@ -1049,11 +1050,11 @@ export function settleHourlyTournaments(state, nowMs) {
     if (!t.auto || t.status !== "inscricoes" || !t.startsAt || t.startsAt > nowMs) continue;
     if (t.format === "arena") {
       if (t.players.length >= 2) { startArena(t, state, nowMs); started++; }
-      else { t.status = "cancelado"; cancelled++; }
+      else { t.status = "cancelado"; t.finishedAt = nowMs; cancelled++; }
       continue;
     }
     if (t.players.length >= 4) { startTournamentRound(t, state); started++; }
-    else { t.status = "cancelado"; cancelled++; }
+    else { t.status = "cancelado"; t.finishedAt = nowMs; cancelled++; }
   }
   return { started, cancelled };
 }
@@ -1070,6 +1071,47 @@ export function ensureHourlyTournaments(state = db) {
 function scheduleHourlyTournaments() {
   const tick = () => { if (ensureHourlyTournaments()) save(); };
   setTimeout(() => { tick(); setInterval(tick, 3600000); }, nextHourMs(Date.now()) - Date.now());
+}
+
+// ---------- Limpeza de torneios terminados (de 2 em 2 horas) ----------
+// Os torneios automáticos de hora em hora são 8 por hora e a maioria é
+// cancelada por falta de jogadores — sem limpeza, acumulam para sempre
+// no Postgres/data.json e na memória. De 2 em 2 horas o servidor apaga
+// os torneios que já acabaram (estado "encerrado" ou "cancelado" e hora
+// de fim passada há pelo menos 2 horas — o resultado final fica visível
+// um tempo para os jogadores verem a classificação e o campeão) com as
+// inscrições e as partidas terminadas deles. Nunca apaga torneio em
+// andamento, aberto para inscrição, que ainda vai começar, nem torneio
+// com uma partida ainda a decorrer (uma arena encerrada pode ter
+// partidas que começaram antes do fim). A limpeza não grava por si:
+// quem chama grava, como nos torneios de hora em hora. Corre também no
+// arranque e a cada leitura da aba Torneios, porque o plano free do
+// Render dorme o processo e o temporizador não dispara enquanto dorme.
+export const TOURNAMENT_CLEANUP_MS = 2 * 3600_000;
+// Fim de um torneio: quando acabou (finishedAt), senão o fim marcado
+// (endsAt, arenas), senão o início marcado (torneio cancelado na hora
+// de início), senão a criação. null quando não dá para saber — e aí
+// não se apaga, por segurança.
+export function tournamentEndMs(t) {
+  return t.finishedAt ?? t.endsAt ?? t.startsAt ?? t.createdAt ?? null;
+}
+export function pruneOldTournaments(state = db, nowMs = Date.now()) {
+  const busy = new Set(state.games.filter((g) => g.status === "active" && g.tournamentId != null).map((g) => g.tournamentId));
+  const gone = new Set();
+  state.tournaments = state.tournaments.filter((t) => {
+    if (t.status !== "encerrado" && t.status !== "cancelado") return true;
+    if (busy.has(t.id)) return true; // ainda há partida a decorrer
+    const end = tournamentEndMs(t);
+    if (end == null || nowMs - end < TOURNAMENT_CLEANUP_MS) return true; // fim há menos de 2h (ou sem data): mantém
+    gone.add(t.id);
+    return false;
+  });
+  if (!gone.size) return 0;
+  state.games = state.games.filter((g) => !(gone.has(g.tournamentId) && g.status === "finished"));
+  return gone.size;
+}
+function scheduleTournamentCleanup() {
+  setInterval(() => { if (pruneOldTournaments() > 0) save(); }, TOURNAMENT_CLEANUP_MS);
 }
 
 // ---------- Desafio direto ----------
@@ -2135,9 +2177,11 @@ const routes = {
     // temporizador não dispara enquanto dorme — por isso, a cada leitura
     // da aba, resolve-se o lote cuja hora passou e garante-se o da
     // próxima hora cheia (nunca duplica, pela chave autoKey); as arenas
-    // também são acertadas aqui (terminam na hora e emparelham livres).
+    // também são acertadas aqui (terminam na hora e emparelham livres) e
+    // os torneios já terminados são limpos (de 2 em 2 horas).
     if (ensureHourlyTournaments()) save();
     if (settleArenas()) save();
+    if (pruneOldTournaments() > 0) save();
     const me = authPlayer({ headers });
     return {
     tournaments: db.tournaments.map((t) => ({
@@ -2617,6 +2661,11 @@ if (IS_MAIN) {
   // criar o lote da hora seguinte).
   if (ensureHourlyTournaments()) save();
   scheduleHourlyTournaments();
+  // Limpeza dos torneios terminados: corre no arranque (limpa o que
+  // ficou de antes) e de 2 em 2 horas; a leitura da aba Torneios
+  // também limpa, pelo mesmo motivo do acerto preguiçoso acima.
+  if (pruneOldTournaments() > 0) save();
+  scheduleTournamentCleanup();
   // Aquece o Stockfish em segundo plano: o primeiro jogo contra o
   // computador não espera o WASM carregar. Se falhar, o motor próprio
   // assume — o aquecimento nunca trava o arranque.
