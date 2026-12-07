@@ -23,7 +23,7 @@ subir no Render gratuito e, depois, empacotar para a App Store.
   Ritmos: Bullet 1+0 e 2+1, Blitz 3+2, 5+0 e 5+3, Rápidas 10+5 e 15+10,
   Clássico 30+20 e 60+30. Variantes: Padrão, Chess960 e Australiana
   (peça capturada vai para o bolso e pode ser largada numa casa vazia).
-- **Elo e títulos:** base 1200, K=32. Títulos: XMN 2100, XCM 2200, XM 2300,
+- **Elo e títulos:** base 1200, K=32. Títulos: XMA 2000, XMN 2100, XCM 2200, XM 2300,
   XMI 2400, XGM 2500. Kaique, fundador, começa com 2500 e nunca cai abaixo
   disso. A palavra "Honorário" não aparece nos títulos.
 - **Treino:** 5 problemas do dia + acervo de 12, com dica e progresso salvo.

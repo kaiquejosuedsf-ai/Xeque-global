@@ -122,7 +122,7 @@ passa seu login do Google por esse fluxo. **Não envie sua senha em chat**
 ## 6. O que tem no app
 
 - Jogar online: lobby, fila, relógio, Elo, ranking e títulos
-  (XMN 2100, XCM 2200, XM 2300, XMI 2400, XGM 2500; Kaique, fundador, 2500).
+  (XMA 2000, XMN 2100, XCM 2200, XM 2300, XMI 2400, XGM 2500; Kaique, fundador, 2500).
 - Ritmos: Bullet, Blitz, Rápidas e Clássico. Variantes: Padrão, Chess960
   e Australiana.
 - Treino: problemas do dia, acervo, Aprender a Jogar e Aberturas.
