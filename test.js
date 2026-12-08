@@ -695,7 +695,7 @@ try {
   await post("/api/resign", { gameId: capGameId }, capW);
 
   const live = await api("/api/live");
-  check("ao vivo: Mundial Gukesh x Sindarov 4 x 6 (10 partidas)", live.world.score.Gukesh === 4 && live.world.score.Sindarov === 6 && live.world.gamesPlayed === 10);
+  check("ao vivo: Mundial Gukesh x Sindarov 5 x 6 (11 partidas)", live.world.score.Gukesh === 5 && live.world.score.Sindarov === 6 && live.world.gamesPlayed === 11);
 
   const don = await api("/api/donations");
   check("doações: endpoint devolve chave Pix em formato UUID e valores R$2/5/10/25", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(don.pixKey || "") && JSON.stringify(don.amounts) === JSON.stringify([2, 5, 10, 25]));
@@ -1053,15 +1053,19 @@ try {
   check("paridade: painel de notação chama-se Lances e volta com Posição atual", home.includes("<b>Lances</b>") && home.includes("▶ Posição atual"));
   // Jogo contra o computador: cabeçalho com nível e ritmo + treino sem Elo.
   check("paridade: jogo contra o computador mostra nível, ritmo e treino sem Elo", home.includes("Contra o computador") && home.includes("Partida de treino — não vale Elo e não entra no ranking") && home.includes("São 8 níveis, como no Lichess") && home.includes("Nível 1 · Iniciante — erra bastante e entrega peças, dá para ganhar") && home.includes("Nível 8 · Mestre — o Stockfish no máximo"));
-  // Ao Vivo (prioridade): placar certo após a partida 10 — Sindarov
-  // venceu as partidas 5 e 6 e lidera 6–4; a 11ª é a 2026-12-07.
+  // Ao Vivo (prioridade): placar certo após a partida 11 — Gukesh
+  // venceu de pretas em 68 lances e encostou 6–5; a 12ª é a 2026-12-08.
   const livePar = await api("/api/live", { token: t1 });
-  check("paridade: Ao Vivo tem o placar certo (Gukesh 4 x 6 Sindarov, 10 partidas)", livePar.world?.score?.Gukesh === 4 && livePar.world?.score?.Sindarov === 6 && livePar.world?.gamesPlayed === 10, `placar=${livePar.world?.score?.Gukesh}x${livePar.world?.score?.Sindarov} partidas=${livePar.world?.gamesPlayed}`);
-  check("paridade: Ao Vivo tem os resultados certos (Sindarov venceu as partidas 5 e 6)", Array.isArray(livePar.world?.results) && livePar.world.results.length === 10 && livePar.world.results[4] === "1-0" && livePar.world.results[5] === "0-1" && livePar.world.results[9] === "1/2-1/2", `resultados=${livePar.world?.results?.join(",")}`);
-  check("paridade: Ao Vivo indica a próxima partida 11 a 2026-12-07 com Sindarov de brancas", (livePar.world?.nextGame || "").includes("Partida 11") && (livePar.world?.nextGame || "").includes("2026-12-07"));
+  check("paridade: Ao Vivo tem o placar certo (Gukesh 5 x 6 Sindarov, 11 partidas)", livePar.world?.score?.Gukesh === 5 && livePar.world?.score?.Sindarov === 6 && livePar.world?.gamesPlayed === 11, `placar=${livePar.world?.score?.Gukesh}x${livePar.world?.score?.Sindarov} partidas=${livePar.world?.gamesPlayed}`);
+  check("paridade: Ao Vivo tem os resultados certos (Gukesh venceu a partida 11 de pretas)", Array.isArray(livePar.world?.results) && livePar.world.results.length === 11 && livePar.world.results[4] === "1-0" && livePar.world.results[5] === "0-1" && livePar.world.results[10] === "0-1", `resultados=${livePar.world?.results?.join(",")}`);
+  check("paridade: Ao Vivo indica a próxima partida 12 a 2026-12-08 com Gukesh de brancas", (livePar.world?.nextGame || "").includes("Partida 12") && (livePar.world?.nextGame || "").includes("2026-12-08"));
   check("paridade: Ao Vivo tem os links da transmissão do Lichess e da FIDE", (livePar.world?.broadcastUrl || "").includes("lichess.org/broadcast") && (livePar.world?.fideUrl || "").includes("fide.com"));
   check("paridade: Ao Vivo lista outros torneios ao vivo (sem o Mundial)", Array.isArray(livePar.otherTournaments) && livePar.otherTournaments.length >= 1 && !livePar.otherTournaments.some((t) => (t.name || "").includes("World Chess Championship")) && livePar.otherTournaments.every((t) => t.name && t.url), `outros=${livePar.otherTournaments?.length}`);
-  check("paridade: outros torneios ao vivo incluem o London Chess Classic", livePar.otherTournaments.some((t) => (t.name || "").includes("London Chess Classic")));
+  // O topo ao vivo do Lichess muda todos os dias (o London Chess Classic
+  // saiu do ar em 2026-12-08); o teste aceita qualquer torneio conhecido
+  // da lista dos últimos conhecidos, para não depender de um só evento.
+  const conhecidos = ["London Chess Classic", "Campeonato Argentino", "Kazakhstan Chess Cup", "Campionato Italiano", "European Rapid"];
+  check("paridade: outros torneios ao vivo incluem torneios conhecidos da transmissão", livePar.otherTournaments.some((t) => conhecidos.some((n) => (t.name || "").includes(n))));
   // Mapeamento da API de broadcasts (função pura, com dados falsos).
   clearOtherLiveCacheForTest();
   const fakeTop = await getOtherLiveTournaments(async () => ({ active: [{ tour: { slug: "fide-world-chess-championship-2026", name: "FIDE World Chess Championship 2026", url: "https://lichess.org/broadcast/x" }, round: { name: "Game 11" } }, { tour: { slug: "torneio-teste", name: "Torneio Teste", info: { location: "Lisboa" }, url: "https://lichess.org/broadcast/teste" }, round: { name: "Round 1" } }] }));

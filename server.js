@@ -941,19 +941,19 @@ const OPENINGS = [
   { id: "legal", name: "Armadilha de Légal", moves: ["e4", "e5", "Nf3", "Nc6", "Bc4", "d6", "Nc3", "Bg4", "h3", "Bh5", "Nxe5"], idea: "Armadilha clássica: sacrifica a dama e termina com mate de cavalo e bispo.", trap: "Se as pretas não comerem a dama, as brancas só ganham um peão." },
 ];
 // Ao Vivo: Mundial FIDE 2026 — dados da transmissão oficial do Lichess
-// (conferidos em 2026-12-06, após a partida 10: Sindarov venceu as
-// partidas 5 e 6 e lidera 6–4; a 10ª empatou em 43 lances). O placar é
-// recalculado no cliente quando houver PGN novo; aqui fica o último
-// estado conhecido.
+// (conferidos em 2026-12-08, após a partida 11: Gukesh venceu de
+// pretas em 68 lances; Sindarov lidera 6–5; a 12ª é 2026-12-08, 11h,
+// Gukesh de brancas). O placar é recalculado no cliente quando houver
+// PGN novo; aqui fica o último estado conhecido.
 const WORLD_CHAMPIONSHIP = {
   event: "Campeonato Mundial FIDE 2026", place: "Genebra", players: ["Gukesh", "Sindarov"],
-  score: { Gukesh: 4, Sindarov: 6 }, gamesPlayed: 10,
+  score: { Gukesh: 5, Sindarov: 6 }, gamesPlayed: 11,
   format: "14 partidas · primeiro a 7,5 pontos", dates: "24 nov – 12 dez 2026",
-  nextGame: "Partida 11 — 2026-12-07, 11h (Brasília), Sindarov de brancas",
+  nextGame: "Partida 12 — 2026-12-08, 11h (Brasília), Gukesh de brancas",
   source: "Transmissão oficial do Lichess (broadcast FIDE)",
   broadcastUrl: "https://lichess.org/broadcast/fide-world-chess-championship-2026/qfkdt8mn",
   fideUrl: "https://worldchampionship.fide.com/",
-  results: ["1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1-0", "0-1", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2"],
+  results: ["1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1-0", "0-1", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "0-1"],
 };
 // Outros torneios ao vivo (versão Muse): o topo da transmissão oficial
 // do Lichess (GET /api/broadcast/top, pública, sem login), sem o Mundial
