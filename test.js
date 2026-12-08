@@ -4,7 +4,7 @@
 // Elo, treino, torneio, ao vivo, migração e recuperação de senha.
 // A fórmula do Elo é importada do servidor (o listen só roda como programa
 // principal, por isso importar aqui não sobe outro servidor).
-import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, botWeakMove, materialScoreFen, SF_CONFIG, BOT_LEVELS, normalizeBotLevel, botLevelLabel, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, bestRating, migrateLegacyRatings, titleFor, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, chatRateOk, pruneChatMessages, PUZZLES, validatePuzzleSolution, playPuzzleMove, rushPointsForSolve, streakDifficulty, coordinatesScore, createTrainingSession, finishTrainingSession, trainingSessionPublic, endgameStatusAfterMove, RUSH_DURATION_MS, RUSH_MAX_MISTAKES, ENDGAME_MAX_MOVES, COORDINATES_DURATIONS, ENDGAME_TYPES, pruneOldTournaments, TOURNAMENT_CLEANUP_MS } from "./server.js";
+import { eloDelta, eloDrawDelta, eloK, eloLoss, ensureStateTable, loadStateFromPool, saveStateToPool, createHourlyTournaments, settleHourlyTournaments, hourStartMs, nextHourMs, HOURLY_TOURNAMENTS, evaluateFen, classifyLoss, accuracyFor, analyzeGame, parsePgnGame, onlineCounts, touchPresence, ONLINE_WINDOW_MS, lichessDailyToPuzzle, getLichessDailyPuzzle, ARENA_DURATION_MS, arenaResultPoints, arenaStandings, pairArenaGames, settleArenas, botChooseMove, botChooseMoveLocal, botWeakMove, materialScoreFen, SF_CONFIG, BOT_LEVELS, normalizeBotLevel, botLevelLabel, stockfishBestMove, stockfishEval, analyzeGameStockfish, winProbCp, classifyWpLoss, lightBestMove, categoryForTimeControl, ratingDeltas, bestRating, migrateLegacyRatings, titleFor, variantWin, kingSquare, pickQueueOpponent, analysisCacheKey, disableStockfishForTest, enableStockfishForTest, gameFens, getOtherLiveTournaments, clearOtherLiveCacheForTest, getWorldChampionship, clearWorldCacheForTest, worldScoreFromResults, worldNextGameText, WORLD_CACHE_MS, chatRateOk, pruneChatMessages, PUZZLES, validatePuzzleSolution, playPuzzleMove, rushPointsForSolve, streakDifficulty, coordinatesScore, createTrainingSession, finishTrainingSession, trainingSessionPublic, endgameStatusAfterMove, RUSH_DURATION_MS, RUSH_MAX_MISTAKES, ENDGAME_MAX_MOVES, COORDINATES_DURATIONS, ENDGAME_TYPES, pruneOldTournaments, TOURNAMENT_CLEANUP_MS } from "./server.js";
 import { Chess } from "chess.js";
 import fs from "node:fs";
 import WebSocket from "ws";
@@ -695,7 +695,11 @@ try {
   await post("/api/resign", { gameId: capGameId }, capW);
 
   const live = await api("/api/live");
-  check("ao vivo: Mundial Gukesh x Sindarov 5 x 7 (12 partidas)", live.world.score.Gukesh === 5 && live.world.score.Sindarov === 7 && live.world.gamesPlayed === 12);
+  // O placar vem da transmissão do Lichess, por isso o teste confere as
+  // contas (cada partida terminada soma exatamente 1 ponto), não o placar
+  // de hoje — o Mundial continua depois do teste.
+  check("ao vivo: placar do Mundial soma 1 ponto por partida terminada", live.world.score.Gukesh + live.world.score.Sindarov === live.world.gamesPlayed && Array.isArray(live.world.results) && live.world.results.length === live.world.gamesPlayed, `placar=${live.world.score.Gukesh}x${live.world.score.Sindarov} partidas=${live.world.gamesPlayed}`);
+  check("ao vivo: Mundial tem próxima partida (ou match encerrado) e links da transmissão", typeof live.world.nextGame === "string" && live.world.nextGame.length > 0 && (live.world.broadcastUrl || "").includes("lichess.org/broadcast"));
 
   const don = await api("/api/donations");
   check("doações: endpoint devolve chave Pix em formato UUID e valores R$2/5/10/25", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(don.pixKey || "") && JSON.stringify(don.amounts) === JSON.stringify([2, 5, 10, 25]));
@@ -1053,13 +1057,14 @@ try {
   check("paridade: painel de notação chama-se Lances e volta com Posição atual", home.includes("<b>Lances</b>") && home.includes("▶ Posição atual"));
   // Jogo contra o computador: cabeçalho com nível e ritmo + treino sem Elo.
   check("paridade: jogo contra o computador mostra nível, ritmo e treino sem Elo", home.includes("Contra o computador") && home.includes("Partida de treino — não vale Elo e não entra no ranking") && home.includes("São 8 níveis, como no Lichess") && home.includes("Nível 1 · Iniciante — erra bastante e entrega peças, dá para ganhar") && home.includes("Nível 8 · Mestre — o Stockfish no máximo"));
-  // Ao Vivo (prioridade): placar certo após a partida 12 — Sindarov
-  // venceu de pretas em 33 lances (sacrifício de dama 33...Qe2+) e
-  // lidera 7–5; a 13ª é a 2026-12-10, Sindarov de brancas.
+  // Ao Vivo (prioridade): o placar do Mundial é calculado sozinho da
+  // transmissão do Lichess — os testes de unidade abaixo conferem o
+  // cálculo com dados falsos; aqui só valem as contas (1 ponto por
+  // partida terminada) e os links, para não depender do placar de hoje.
   const livePar = await api("/api/live", { token: t1 });
-  check("paridade: Ao Vivo tem o placar certo (Gukesh 5 x 7 Sindarov, 12 partidas)", livePar.world?.score?.Gukesh === 5 && livePar.world?.score?.Sindarov === 7 && livePar.world?.gamesPlayed === 12, `placar=${livePar.world?.score?.Gukesh}x${livePar.world?.score?.Sindarov} partidas=${livePar.world?.gamesPlayed}`);
-  check("paridade: Ao Vivo tem os resultados certos (Sindarov venceu a partida 12 de pretas)", Array.isArray(livePar.world?.results) && livePar.world.results.length === 12 && livePar.world.results[4] === "1-0" && livePar.world.results[5] === "0-1" && livePar.world.results[10] === "0-1" && livePar.world.results[11] === "0-1", `resultados=${livePar.world?.results?.join(",")}`);
-  check("paridade: Ao Vivo indica a próxima partida 13 a 2026-12-10 com Sindarov de brancas", (livePar.world?.nextGame || "").includes("Partida 13") && (livePar.world?.nextGame || "").includes("2026-12-10"));
+  check("paridade: Ao Vivo tem o placar calculado da transmissão (soma 1 ponto por partida)", livePar.world?.score?.Gukesh + livePar.world?.score?.Sindarov === livePar.world?.gamesPlayed && Array.isArray(livePar.world?.results) && livePar.world.results.length === livePar.world.gamesPlayed, `placar=${livePar.world?.score?.Gukesh}x${livePar.world?.score?.Sindarov} partidas=${livePar.world?.gamesPlayed}`);
+  check("paridade: Ao Vivo tem só resultados válidos (1-0, 0-1 ou empate)", livePar.world.results.every((r) => ["1-0", "0-1", "1/2-1/2"].includes(r)), `resultados=${livePar.world?.results?.join(",")}`);
+  check("paridade: Ao Vivo indica a próxima partida (ou o fim do match)", typeof livePar.world?.nextGame === "string" && /Partida \d+|Match encerrado|Desempate/.test(livePar.world.nextGame || ""), `proxima=${livePar.world?.nextGame}`);
   check("paridade: Ao Vivo tem os links da transmissão do Lichess e da FIDE", (livePar.world?.broadcastUrl || "").includes("lichess.org/broadcast") && (livePar.world?.fideUrl || "").includes("fide.com"));
   check("paridade: Ao Vivo lista outros torneios ao vivo (sem o Mundial)", Array.isArray(livePar.otherTournaments) && livePar.otherTournaments.length >= 1 && !livePar.otherTournaments.some((t) => (t.name || "").includes("World Chess Championship")) && livePar.otherTournaments.every((t) => t.name && t.url), `outros=${livePar.otherTournaments?.length}`);
   // O topo ao vivo do Lichess muda todos os dias (o London Chess Classic
@@ -1075,6 +1080,65 @@ try {
   const fallbackTop = await getOtherLiveTournaments(async () => { throw new Error("sem rede"); });
   check("paridade: sem rede, os outros torneios voltam à lista dos últimos conhecidos", fallbackTop.some((t) => (t.name || "").includes("London Chess Classic")));
   check("paridade: a página tem o cartão de outros torneios ao vivo", home.includes("Outros torneios ao vivo") && home.includes("Transmissão no Lichess") && home.includes("Site oficial da FIDE"));
+  check("paridade: a página mostra a partida ao vivo e o aviso de placar desatualizado", home.includes("Ao vivo agora") && home.includes("pode estar desatualizado"));
+  // Mundial automático: placar calculado da transmissão, com dados falsos.
+  // 3 partidas terminadas (empate, Gukesh vence de brancas, Gukesh vence
+  // de pretas) e a 4ª por jogar a 2026-12-10, 11h (Brasília), Sindarov
+  // de brancas — placar Gukesh 2,5 x 0,5 Sindarov.
+  check("ao vivo automático: worldScoreFromResults soma vitória e empate pelo lado certo", JSON.stringify(worldScoreFromResults([{ white: "Gukesh", black: "Sindarov", result: "1-0" }, { white: "Sindarov", black: "Gukesh", result: "0-1" }, { white: "Gukesh", black: "Sindarov", result: "1/2-1/2" }, { white: "Gukesh", black: "Sindarov", result: "*" }])) === JSON.stringify({ Gukesh: 2.5, Sindarov: 0.5 }));
+  check("ao vivo automático: worldNextGameText formata data e hora de Brasília", worldNextGameText(13, Date.UTC(2026, 11, 10, 14, 0, 0), "Sindarov") === "Partida 13 — 2026-12-10, 11h (Brasília), Sindarov de brancas");
+  const fakeWorldRounds = [
+    { id: "r1", name: "Game 1", slug: "game-1", finished: true, startsAt: Date.UTC(2026, 10, 24, 14, 0, 0) },
+    { id: "r2", name: "Game 2", slug: "game-2", finished: true, startsAt: Date.UTC(2026, 10, 25, 14, 0, 0) },
+    { id: "r3", name: "Game 3", slug: "game-3", finished: true, startsAt: Date.UTC(2026, 10, 26, 14, 0, 0) },
+    { id: "r4", name: "Game 4", slug: "game-4", finished: false, startsAt: Date.UTC(2026, 11, 10, 14, 0, 0) },
+  ];
+  const fakeWorldRoundJson = (name, status, fen = "") => ({ games: [{ name, status, fen, players: [] }] });
+  const fakeWorldFetcher = (roundById) => async (url) => {
+    if (url === "https://lichess.org/api/broadcast/qfkdt8mn") return { rounds: fakeWorldRounds };
+    const m = url.match(/\/api\/broadcast\/-\/-\/(\w+)$/);
+    if (m && roundById[m[1]]) return roundById[m[1]];
+    throw new Error("url inesperada: " + url);
+  };
+  const fakeRoundsA = {
+    r1: fakeWorldRoundJson("Sindarov, Javokhir - Gukesh D", "½-½"),
+    r2: fakeWorldRoundJson("Gukesh D - Sindarov, Javokhir", "1-0"),
+    r3: fakeWorldRoundJson("Sindarov, Javokhir - Gukesh D", "0-1"),
+    r4: fakeWorldRoundJson("Sindarov, Javokhir - Gukesh D", "*"),
+  };
+  clearWorldCacheForTest();
+  const worldA = await getWorldChampionship(fakeWorldFetcher(fakeRoundsA), Date.UTC(2026, 11, 9, 14, 0, 0));
+  check("ao vivo automático: placar calculado dos resultados da transmissão (2,5 x 0,5, 3 partidas)", worldA.score.Gukesh === 2.5 && worldA.score.Sindarov === 0.5 && worldA.gamesPlayed === 3 && JSON.stringify(worldA.results) === JSON.stringify(["1/2-1/2", "1-0", "0-1"]) && worldA.stale === false, `placar=${worldA.score.Gukesh}x${worldA.score.Sindarov} resultados=${worldA.results?.join(",")}`);
+  check("ao vivo automático: próxima partida vem da transmissão (data, hora e brancas)", worldA.nextGame === "Partida 4 — 2026-12-10, 11h (Brasília), Sindarov de brancas" && worldA.liveGame === null, `proxima=${worldA.nextGame}`);
+  // A mesma transmissão, mas com a 4ª partida já começada: aparece ao
+  // vivo, sem somar no placar, e não há próxima (só havia 4 rodadas).
+  const fakeRoundsB = { ...fakeRoundsA, r4: fakeWorldRoundJson("Sindarov, Javokhir - Gukesh D", "*", "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2") };
+  clearWorldCacheForTest();
+  const worldB = await getWorldChampionship(fakeWorldFetcher(fakeRoundsB), Date.UTC(2026, 11, 10, 15, 0, 0));
+  check("ao vivo automático: partida em andamento aparece como ao vivo (brancas e número)", worldB.liveGame?.n === 4 && worldB.liveGame?.white === "Sindarov" && worldB.liveGame?.black === "Gukesh" && worldB.gamesPlayed === 3 && worldB.score.Gukesh === 2.5, `aoVivo=${JSON.stringify(worldB.liveGame)}`);
+  check("ao vivo automático: com a última partida ao vivo, não há próxima partida", worldB.nextGame === "Match encerrado", `proxima=${worldB.nextGame}`);
+  // Sem rede, o placar guardado da versão entra com aviso de desatualizado.
+  clearWorldCacheForTest();
+  const worldC = await getWorldChampionship(async () => { throw new Error("sem rede"); }, Date.UTC(2026, 11, 9, 14, 0, 0));
+  check("ao vivo automático: sem rede, usa o último placar conhecido com aviso", worldC.stale === true && worldC.score.Gukesh === 5 && worldC.score.Sindarov === 7 && worldC.gamesPlayed === 12 && worldC.results.length === 12, `placar=${worldC.score.Gukesh}x${worldC.score.Sindarov} stale=${worldC.stale}`);
+  // Rodada marcada como terminada mas sem resultado: descarta a
+  // atualização e volta ao último placar conhecido, com aviso.
+  clearWorldCacheForTest();
+  const worldD = await getWorldChampionship(fakeWorldFetcher({ ...fakeRoundsA, r3: fakeWorldRoundJson("Sindarov, Javokhir - Gukesh D", "*") }), Date.UTC(2026, 11, 9, 14, 0, 0));
+  check("ao vivo automático: rodada terminada sem resultado não inventa placar", worldD.stale === true && worldD.score.Gukesh === 5 && worldD.score.Sindarov === 7, `placar=${worldD.score.Gukesh}x${worldD.score.Sindarov} stale=${worldD.stale}`);
+  // Cache: a 2ª leitura não busca nada; depois de 5 min, busca só o
+  // torneio e a rodada atual (os resultados guardados não voltam).
+  clearWorldCacheForTest();
+  let worldCalls = 0;
+  const countingFetcher = async (url) => { worldCalls++; return fakeWorldFetcher(fakeRoundsA)(url); };
+  const nowA = Date.UTC(2026, 11, 9, 14, 0, 0);
+  await getWorldChampionship(countingFetcher, nowA);
+  const callsFirst = worldCalls;
+  await getWorldChampionship(countingFetcher, nowA);
+  check("ao vivo automático: cache de 5 min não busca a transmissão de novo", worldCalls === callsFirst && callsFirst === 5, `buscas=${worldCalls}`);
+  await getWorldChampionship(countingFetcher, nowA + WORLD_CACHE_MS + 1000);
+  check("ao vivo automático: ao expirar o cache, só busca o torneio e a rodada atual", worldCalls === callsFirst + 2, `buscas=${worldCalls} (antes ${callsFirst})`);
+  clearWorldCacheForTest();
   // Perfil: editar nome e país (conta logada), como na versão Muse.
   const profBefore = (await api("/api/me", { token: t1 })).profile;
   const profEdit = await post("/api/profile", { name: profBefore.name, country: "Portugal" }, t1);

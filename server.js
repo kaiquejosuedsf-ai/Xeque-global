@@ -940,22 +940,141 @@ const OPENINGS = [
   { id: "london", name: "Sistema London", moves: ["d4", "d5", "Bf4", "Nf6", "e3"], idea: "Sistema sólido para as brancas: mesmas ideias contra quase tudo.", trap: "É sólido, mas pouco ambicioso se as pretas jogarem bem." },
   { id: "legal", name: "Armadilha de Légal", moves: ["e4", "e5", "Nf3", "Nc6", "Bc4", "d6", "Nc3", "Bg4", "h3", "Bh5", "Nxe5"], idea: "Armadilha clássica: sacrifica a dama e termina com mate de cavalo e bispo.", trap: "Se as pretas não comerem a dama, as brancas só ganham um peão." },
 ];
-// Ao Vivo: Mundial FIDE 2026 — dados da transmissão oficial do Lichess
-// (conferidos em 2026-12-08, após a partida 12: Sindarov venceu de
-// pretas em 33 lances, com sacrifício de dama 33...Qe2+; Sindarov lidera
-// 7–5 e está a meio ponto do título; a 13ª é 2026-12-10, 11h, Sindarov
-// de brancas). O placar é recalculado no cliente quando houver
-// PGN novo; aqui fica o último estado conhecido.
-const WORLD_CHAMPIONSHIP = {
+// Ao Vivo: Mundial FIDE 2026 — o placar é calculado sozinho a partir da
+// transmissão oficial do Lichess (broadcast), sem placar fixo no código:
+// o servidor busca o torneio (GET /api/broadcast/qfkdt8mn) e cada rodada
+// (GET /api/broadcast/-/-/<roundId>), soma os resultados das partidas
+// terminadas e mostra a partida em andamento como ao vivo. Sem rede, usa
+// o último placar conhecido guardado (na memória, no banco em
+// db.worldLive ou, em último caso, o WORLD_FALLBACK), com aviso de que
+// pode estar desatualizado. Resultados de rodadas terminadas nunca mudam,
+// por isso ficam guardados em worldRoundResults e só a rodada atual é
+// buscada de novo a cada atualização (cache de 5 minutos).
+const WORLD_TOUR_ID = "qfkdt8mn";
+const WORLD_META = {
   event: "Campeonato Mundial FIDE 2026", place: "Genebra", players: ["Gukesh", "Sindarov"],
-  score: { Gukesh: 5, Sindarov: 7 }, gamesPlayed: 12,
   format: "14 partidas · primeiro a 7,5 pontos", dates: "24 nov – 12 dez 2026",
-  nextGame: "Partida 13 — 2026-12-10, 11h (Brasília), Sindarov de brancas",
   source: "Transmissão oficial do Lichess (broadcast FIDE)",
   broadcastUrl: "https://lichess.org/broadcast/fide-world-chess-championship-2026/qfkdt8mn",
   fideUrl: "https://worldchampionship.fide.com/",
-  results: ["1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1-0", "0-1", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "0-1", "0-1"],
 };
+// Último placar conhecido no dia do lançamento desta versão (após a
+// partida 12, 2026-12-08: Sindarov venceu de pretas em 33 lances, com
+// sacrifício de dama 33...Qe2+; Sindarov lidera 7–5 e está a meio ponto
+// do título). Só entra em cena se o Lichess falhar e não houver nenhum
+// placar guardado ainda.
+const WORLD_FALLBACK = {
+  ...WORLD_META,
+  score: { Gukesh: 5, Sindarov: 7 }, gamesPlayed: 12,
+  nextGame: "Partida 13 — 2026-12-10, 11h (Brasília), Sindarov de brancas",
+  results: ["1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1-0", "0-1", "1/2-1/2", "1/2-1/2", "1/2-1/2", "1/2-1/2", "0-1", "0-1"],
+  liveGame: null, stale: true, updatedAt: null,
+};
+// "Gukesh D - Sindarov, Javokhir" -> { white: "Gukesh", black: "Sindarov" }
+// (no Lichess o nome traz o sobrenome primeiro; o placar usa só o
+// primeiro nome, como o resto do site).
+function worldShortName(full) {
+  const n = String(full || "");
+  if (/gukesh/i.test(n)) return "Gukesh";
+  if (/sindarov/i.test(n)) return "Sindarov";
+  return (n.split(/[ ,]/)[0] || n).trim();
+}
+function worldPlayersFromGameName(name) {
+  const parts = String(name || "").split(" - ");
+  return { white: worldShortName(parts[0]), black: worldShortName(parts[1]) };
+}
+// Soma o placar a partir dos resultados: [{ white, black, result }] —
+// "1-0" dá 1 ponto a quem jogou de brancas, "0-1" a quem jogou de
+// pretas, "1/2-1/2" (ou "½-½", como vem da transmissão) dá meio ponto
+// a cada lado. "*" (em andamento ou por jogar) não soma.
+export function worldScoreFromResults(games) {
+  const score = { Gukesh: 0, Sindarov: 0 };
+  for (const g of games || []) {
+    if (g.result === "1-0") score[g.white] = (score[g.white] || 0) + 1;
+    else if (g.result === "0-1") score[g.black] = (score[g.black] || 0) + 1;
+    else if (g.result === "1/2-1/2" || g.result === "½-½") { score[g.white] = (score[g.white] || 0) + 0.5; score[g.black] = (score[g.black] || 0) + 0.5; }
+  }
+  return score;
+}
+// O status da transmissão usa "½-½" para o empate; cá dentro o empate
+// é sempre "1/2-1/2", como nos resultados das partidas do app.
+function worldNormalizeResult(status) { return status === "½-½" ? "1/2-1/2" : status; }
+// "Partida 13 — 2026-12-10, 11h (Brasília), Sindarov de brancas".
+export function worldNextGameText(n, startsAtMs, whiteShort) {
+  const fmt = new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hour12: false });
+  const p = Object.fromEntries(fmt.formatToParts(new Date(startsAtMs)).map((x) => [x.type, x.value]));
+  return `Partida ${n} — ${p.year}-${p.month}-${p.day}, ${p.hour}h (Brasília), ${whiteShort} de brancas`;
+}
+export const WORLD_CACHE_MS = 5 * 60_000;
+let worldCache = { at: 0, data: null };
+let worldRoundResults = new Map(); // roundId -> { result, white, black } (só partidas terminadas)
+// Só para os testes: limpa o cache do Mundial e os resultados guardados.
+export function clearWorldCacheForTest() { worldCache = { at: 0, data: null }; worldRoundResults = new Map(); }
+export async function getWorldChampionship(fetcher = fetchJson, now = Date.now()) {
+  if (worldCache.data && now - worldCache.at < WORLD_CACHE_MS) return worldCache.data;
+  try {
+    const tour = await fetcher(`https://lichess.org/api/broadcast/${WORLD_TOUR_ID}`, 8000);
+    const rounds = [...(tour?.rounds || [])].sort((a, b) => (a.startsAt || 0) - (b.startsAt || 0));
+    if (!rounds.length) throw new Error("sem rodadas");
+    const finished = [];
+    const unknownIds = [];
+    for (let i = 0; i < rounds.length; i++) {
+      const r = rounds[i];
+      if (!r.finished) continue;
+      const known = worldRoundResults.get(r.id);
+      if (known) finished.push({ n: i + 1, ...known });
+      else unknownIds.push({ n: i + 1, id: r.id });
+    }
+    // As rodadas terminadas sem resultado guardado são buscadas juntas;
+    // se alguma vier sem resultado (a transmissão às vezes marca a rodada
+    // como terminada antes da hora), a atualização inteira é descartada e
+    // vale o último placar conhecido.
+    const fetched = await Promise.all(unknownIds.map(async ({ n, id }) => {
+      const roundJson = await fetcher(`https://lichess.org/api/broadcast/-/-/${id}`, 8000);
+      const g = (roundJson?.games || [])[0];
+      if (!g || !g.status || g.status === "*") throw new Error("rodada sem resultado");
+      const { white, black } = worldPlayersFromGameName(g.name);
+      const known = { result: worldNormalizeResult(g.status), white, black };
+      worldRoundResults.set(id, known);
+      return { n, ...known };
+    }));
+    finished.push(...fetched);
+    finished.sort((a, b) => a.n - b.n);
+    const unfinished = rounds.map((r, i) => ({ n: i + 1, round: r })).filter((x) => !x.round.finished);
+    const liveRound = unfinished.find((x) => x.round.startsAt <= now) || null;
+    const nextRound = unfinished.find((x) => x !== liveRound) || null;
+    let liveGame = null, nextGameText = "Match encerrado";
+    const score = worldScoreFromResults(finished);
+    if (score.Gukesh === 7 && score.Sindarov === 7) nextGameText = "Desempate — 2026-12-12";
+    const toFetch = [];
+    if (liveRound) toFetch.push(["live", liveRound]);
+    if (nextRound) toFetch.push(["next", nextRound]);
+    const roundData = new Map(await Promise.all(toFetch.map(async ([kind, x]) => {
+      const roundJson = await fetcher(`https://lichess.org/api/broadcast/-/-/${x.round.id}`, 8000);
+      return [kind, { x, game: (roundJson?.games || [])[0] || null }];
+    })));
+    if (roundData.has("live")) {
+      const { x, game } = roundData.get("live");
+      const { white, black } = game?.name ? worldPlayersFromGameName(game.name) : { white: x.n % 2 === 1 ? "Sindarov" : "Gukesh", black: x.n % 2 === 1 ? "Gukesh" : "Sindarov" };
+      liveGame = { n: x.n, white, black, startsAt: x.round.startsAt };
+    }
+    if (roundData.has("next")) {
+      const { x, game } = roundData.get("next");
+      const { white } = game?.name ? worldPlayersFromGameName(game.name) : { white: x.n % 2 === 1 ? "Sindarov" : "Gukesh", black: "" };
+      nextGameText = worldNextGameText(x.n, x.round.startsAt, white);
+    }
+    const world = { ...WORLD_META, score, gamesPlayed: finished.length, results: finished.map((g) => g.result), nextGame: nextGameText, liveGame, stale: false, updatedAt: now };
+    worldCache = { at: now, data: world };
+    return world;
+  } catch {
+    // Sem o Lichess: o último placar conhecido guardado (na memória, no
+    // banco ou, em último caso, o da versão), com aviso de desatualizado.
+    const last = worldCache.data || db.worldLive || WORLD_FALLBACK;
+    const staleWorld = { ...last, stale: true, updatedAt: last.updatedAt ?? null };
+    worldCache = { at: now, data: staleWorld };
+    return staleWorld;
+  }
+}
 // Outros torneios ao vivo (versão Muse): o topo da transmissão oficial
 // do Lichess (GET /api/broadcast/top, pública, sem login), sem o Mundial
 // (que tem o cartão próprio). Cache de 10 min; sem rede, volta a lista
@@ -2647,7 +2766,11 @@ const routes = {
   "GET /api/live": async ({ q, headers }) => {
     const me = authPlayer({ q, headers });
     const live = db.games.filter((g) => g.status === "active").map((g) => toGameState(g, me));
-    return { world: WORLD_CHAMPIONSHIP, liveGames: live, otherTournaments: await getOtherLiveTournaments() };
+    const world = await getWorldChampionship();
+    // Guarda o último placar conhecido no banco, para o Ao Vivo continuar
+    // certo mesmo se o Lichess cair (só grava quando o placar muda).
+    if (!world.stale && JSON.stringify(db.worldLive || null) !== JSON.stringify(world)) { db.worldLive = world; save(); }
+    return { world, liveGames: live, otherTournaments: await getOtherLiveTournaments() };
   },
   // --- Migração (só dados públicos, só APIs oficiais, sem senha de lá) ---
   "GET /api/migrate/lichess": async ({ q }) => {

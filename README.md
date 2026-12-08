@@ -32,9 +32,7 @@ subir no Render gratuito e, depois, empacotar para a App Store.
 - **Torneios:** criar com formato (Suíço, Mata-mata, Todos contra todos),
   variante, ritmo e 4 a 16 vagas. Começa sozinho quando lota ou pelo
   criador. No mata-mata, o empate elimina quem jogou de brancas.
-- **Ao Vivo:** Mundial FIDE 2026 — Gukesh x Sindarov, 3½ x 5½ após 9
-  partidas (dados da transmissão oficial do Lichess, conferidos em
-  2026-12-06) — mais as partidas ao vivo do próprio app.
+- **Ao Vivo:** Mundial FIDE 2026 — Gukesh x Sindarov, com o placar calculado sozinho da transmissão oficial do Lichess (a partida em andamento aparece como ao vivo; sem rede, mostra o último placar conhecido com aviso).
 - **Migração:** vincular Lichess e Chess.com só com o nome de usuário,
   pelas APIs públicas oficiais, sem senha de lá. Aviso de que o Xeque
   Global não é afiliado a nenhuma das duas, e que a migração não transfere
